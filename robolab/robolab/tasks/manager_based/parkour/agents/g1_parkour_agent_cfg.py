@@ -23,3 +23,9 @@ class G1ParkourAmpRunnerCfg(RP1ParkourAmpRunnerCfg):
             mirror_loss_coeff=0.2,
             data_augmentation_func=g1.compute_symmetric_states,
         )
+
+
+@configclass
+class G1ParkourSafeAmpRunnerCfg(G1ParkourAmpRunnerCfg):
+    experiment_name = "g1_29dof_parkour_gemini335_safestair"
+    wandb_project = "g1_29dof_parkour_gemini335_safestair"

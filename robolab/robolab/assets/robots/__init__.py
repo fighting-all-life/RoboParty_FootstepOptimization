@@ -30,3 +30,5 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 from .roboparty import *
+
+from .unitree_g1 import *

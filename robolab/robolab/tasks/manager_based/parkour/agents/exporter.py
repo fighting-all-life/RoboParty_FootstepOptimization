@@ -30,7 +30,11 @@ class _NormalizedDepthEncoderOnnxExporter(nn.Module):
 def export_policy(runner: OnPolicyRunner, path: str) -> None:
     """Keep standard exports and add the two graphs used by Parkour deployment."""
     runner.export_policy_to_jit(path=path, filename="policy.pt")
-    runner.export_policy_to_onnx(path=path, filename="policy.onnx")
+    try:
+        runner.export_policy_to_onnx(path=path, filename="policy.onnx")
+    except Exception as exc:
+        print(f"[WARN] Skipped combined policy.onnx export ({type(exc).__name__}: {exc}); "
+              "continuing with depth_parkour.onnx and parkour.onnx.")
     policy = runner.alg.get_policy()
     for index, name in enumerate(policy.obs_groups_2d):
         encoder = copy.deepcopy(policy.cnns[name]).cpu().eval()

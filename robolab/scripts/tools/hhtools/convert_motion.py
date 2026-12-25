@@ -22,8 +22,14 @@ from scipy.spatial.transform import Rotation, Slerp
 
 def load_robot(robot: str):
     from robolab.assets.robots.roboparty import RP1_24DOF_CFG, RP1_CFG, RPO_CFG
+    from robolab.assets.robots.unitree_g1 import G1_29DOF_CFG
 
-    cfg = {"rpo": RPO_CFG, "rp1": RP1_CFG, "rp1_24dof": RP1_24DOF_CFG}[robot]
+    cfg = {
+        "rpo": RPO_CFG,
+        "rp1": RP1_CFG,
+        "rp1_24dof": RP1_24DOF_CFG,
+        "g1_29dof": G1_29DOF_CFG,
+    }[robot]
     asset_path = Path(cfg.spawn.asset_path).resolve()
     spec = mujoco.MjSpec.from_file(str(asset_path))
     spec.compiler.fusestatic = False
@@ -189,7 +195,7 @@ def convert_motion(model, joint_names, body_names, joint_q, source_names, fps):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--robot", choices=("rpo", "rp1", "rp1_24dof"), required=True)
+    parser.add_argument("--robot", choices=("rpo", "rp1", "rp1_24dof", "g1_29dof"), required=True)
     parser.add_argument("--input_file", "-f", type=Path, required=True)
     parser.add_argument("--output_file", "-o", type=Path, required=True, help="AMP .pkl or BeyondMimic .npz output.")
     parser.add_argument("--output_fps", type=float, help="Defaults to the source rate for AMP and 50 Hz for BeyondMimic.")

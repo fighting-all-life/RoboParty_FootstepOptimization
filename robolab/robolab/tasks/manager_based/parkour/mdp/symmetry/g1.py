@@ -1,7 +1,7 @@
 # Copyright (c) 2025-2026, The RoboLab Project Developers.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Left-right symmetry for Unitree G1 29-DoF Parkour (proprio + depth flip + height scan + actions)."""
+"""Left-right symmetry for Unitree G1 29-DoF Parkour (depth & Stage-2 ExplicitBEV)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from robolab.tasks.direct.base.mdp.symmetry.g1 import mirror_joints
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
-__all__ = ["compute_symmetric_states"]
+__all__ = ["compute_symmetric_states", "compute_symmetric_states_bev"]
 
 
 @torch.no_grad()
@@ -38,6 +38,46 @@ def compute_symmetric_states(
         )
         obs_aug["depth"][:batch_size] = obs["depth"][:]
         obs_aug["depth"][batch_size : 2 * batch_size] = torch.flip(obs["depth"], dims=(-1,))
+    else:
+        obs_aug = None
+
+    if actions is not None:
+        batch_size = actions.shape[0]
+        actions_aug = torch.empty((batch_size * 2, *actions.shape[1:]), device=actions.device, dtype=actions.dtype)
+        actions_aug[:batch_size] = actions[:]
+        actions_aug[batch_size : 2 * batch_size] = mirror_joints(actions, joint_names)
+    else:
+        actions_aug = None
+
+    return obs_aug, actions_aug
+
+
+@torch.no_grad()
+def compute_symmetric_states_bev(
+    env: ManagerBasedRLEnv,
+    obs: TensorDict | None = None,
+    actions: torch.Tensor | None = None,
+):
+    """Left-right symmetry augmentation for Stage-2 ExplicitBEV (flips BEV y-axis and negates terrain yaw)."""
+    joint_names = _joint_names(env)
+    if obs is not None:
+        batch_size = obs.batch_size[0]
+        obs_aug = obs.repeat(2, *([1] * (obs.batch_dims - 1)))
+        obs_aug["policy"][:batch_size] = obs["policy"][:]
+        obs_aug["policy"][batch_size : 2 * batch_size] = _transform_policy_obs_left_right(
+            env, obs["policy"], joint_names
+        )
+        obs_aug["critic"][:batch_size] = obs["critic"][:]
+        obs_aug["critic"][batch_size : 2 * batch_size] = _transform_critic_obs_left_right(
+            env, obs["critic"], joint_names
+        )
+        obs_aug["bev"][:batch_size] = obs["bev"][:]
+        obs_aug["bev"][batch_size : 2 * batch_size] = torch.flip(obs["bev"], dims=(-1,))
+        if "terrain_gt" in obs.keys():
+            t_gt = obs["terrain_gt"].clone()
+            t_gt[..., 3] = -t_gt[..., 3]  # mirror theta_yaw
+            obs_aug["terrain_gt"][:batch_size] = obs["terrain_gt"][:]
+            obs_aug["terrain_gt"][batch_size : 2 * batch_size] = t_gt
     else:
         obs_aug = None
 

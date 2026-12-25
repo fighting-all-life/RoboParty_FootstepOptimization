@@ -184,12 +184,27 @@ F_BEV (6 × 50 × 25)
   2. **Phase 2.2（BEV 编码器监督蒸馏，`5000–7000` 轮）**：冻结或低学习率微调 Actor，开启完整 Gemini 335 噪声/丢点/延迟/外参扰动，单独监督训练 `bev_encoder` 使实测估计误差达到 `MAE(h) < 0.8 cm, MAE(d) < 1.0 cm, MAE(d_riser) < 1.2 cm`；
   3. **Phase 2.3（端到端联合微调，`7000–18000` 轮）**：放开全网络按 $\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{PPO}} + \mathcal{L}_{\text{terrain}}$ 联合优化，并逐步撤除仿真特权，导出 `0-bev_encoder.onnx` + `actor.onnx`。
 
-### 4.4 阶段二代码改造清单（第二张空卡准备项）
+### 4.4 阶段二代码改造清单（全部已实现并通过 MJWarp + ONNX 导出验证）
 
-1. `robolab/robolab/tasks/manager_based/parkour/mdp/observations/bev_exteroception.py`（新文件）：实现 GPU 向量化深度图反投影 → IMU 重力对齐 → 短时滑动窗口局部 `2.5D` BEV（6 通道含形态学腐蚀安全踏面）；
-2. `robolab/robolab/tasks/manager_based/parkour/mdp/observations/stair_gt.py`（新文件）：从地形网格与棱线自动提取特权 8 维楼梯几何真值 `z_gt`；
-3. `rsl_rl/rsl_rl/modules/bev_explicit_encoder.py` & `ppo.py`：新增 `BEVExplicitEncoder`（双头输出 `z_hat` + `e_res`）并在 PPO update 中加入 `alpha * L_terrain` 辅助监督损失；
-4. `robolab/robolab/tasks/manager_based/parkour/g1_parkour_explicit_bev_env_cfg.py`（新文件）：继承阶段一的 `G1ParkourSafeEnvCfg`（直接复用全部安全踏面与 CBF-RL 机制），替换感知观测组与地形梯高/踏深随机化范围（`h ∈ [0.06, 0.22] m`, `d ∈ [0.24, 0.36] m`），注册任务 `G1_29DoF-Parkour-ExplicitBEV`。
+1. `robolab/robolab/tasks/manager_based/parkour/mdp/observations/bev_exteroception.py`（已实现）：GPU 向量化深度图反投影 → IMU 重力对齐 + 最低脚底归零 → `0.8 s` 短时滑动窗口局部 `2.5D` BEV（`6 × 50 × 25` 含 3×3 形态学腐蚀安全踏面）；
+2. `robolab/robolab/tasks/manager_based/parkour/mdp/observations/stair_gt.py`（已实现）：从前向 `1.50 × 0.60 m @ 0.05 m` 特权走廊自动提取 6 维楼梯几何真值 `[state_cls, h_step, d_step, theta_yaw, d_next_riser, sigma_gt]`；
+3. `rsl_rl/rsl_rl/models/encoder_model.py` & `rsl_rl/rsl_rl/algorithms/ppo_amp.py`（已实现）：新增 `ExplicitBEVHeadModel` / `ExplicitBEVEncoderMoEModel`（8 维显式几何 + 16 维残差，共 `24` 维），在 `PPOAMP` 增加可选 `terrain_aux_cfg` 联合监督分支（实时上报 `terrain/cls_acc, mae_h_cm, mae_d_cm, mae_riser_cm, mae_yaw_deg`）；
+4. `robolab/robolab/tasks/manager_based/parkour/g1_parkour_explicit_bev_env_cfg.py`、`mdp/symmetry/g1.py`、`agents/g1_parkour_agent_cfg.py`、`agents/exporter.py`、`__init__.py`、`scripts/run_g1_explicit_bev_train.sh`（已实现）：继承阶段一全部安全踏面与 CBF-RL 机制，梯高课程扩至 `0.05–0.22 m`，支持 BEV 左右镜像增强与 `bev_explicit_encoder.onnx` + `parkour.onnx` 导出，已注册 `G1_29DoF-Parkour-ExplicitBEV` / `G1_29DoF-Parkour-ExplicitBEV-Play`。
+
+### 4.5 阶段二启动命令（第二张空卡直接从头训练）
+
+```bash
+cd /home/daji/users/zhangxingming/Human/RoboParty/roboparty_train
+
+trainreg run -- env \
+  CUDA_VISIBLE_DEVICES=<GPU_ID> \
+  PYTHONUNBUFFERED=1 \
+  .venv/bin/python robolab/scripts/rsl_rl/train.py \
+  --task=G1_29DoF-Parkour-ExplicitBEV \
+  --viz=none --logger=tensorboard \
+  --num_envs=2048 --max_iterations=20000 \
+  2>&1 | tee -a repro_logs/g1_parkour_explicit_bev_trainreg.log
+```
 
 ---
 

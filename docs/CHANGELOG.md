@@ -61,5 +61,11 @@
 4. **独立任务注册与端到端冒烟验证**：
    - 注册 `G1_29DoF-Parkour-SafeStair` / `G1_29DoF-Parkour-SafeStair-Play`（独立日志目录 `g1_29dof_parkour_gemini335_safestair`，100% 兼容 `G1_29DoF-Parkour` checkpoint 无缝 `--checkpoint` 续训）；
    - 实测通过 2 轮 MJWarp GPU 续训冒烟（从 `model_10000.pt` 加载 + `--no-resume_optimizer_state`，`10000 → 10002` 轮，`EXIT_CODE: 0`，零 NaN，CBF-RL 滤波与全部 3 项新奖励正常生效）。
-5. **阶段二（ExplicitBEV）架构定稿**：
-   - 规划重力对齐局部 `2.5D` BEV（6 通道含 PolygMap 形态学腐蚀安全踏面 + `0.8 s` 短时滑动窗口补盲）+ `2605.09944` 增强版显式几何头 `[s_t, h_step, d_step, theta_yaw, d_next_riser, sigma_conf]`，待第二张空卡并行研发。
+5. **阶段二（ExplicitBEV）全量代码落地与端到端冒烟通过**：
+   - 新增 `robolab/robolab/tasks/manager_based/parkour/mdp/observations/bev_exteroception.py`（GPU 向量化 Gemini 335 深度反投影 → IMU 重力对齐 + 最低脚底归零 → `0.8 s` `F.grid_sample` 短时滑动窗口补盲 → `6 × 50 × 25` BEV 含 PolygMap 3×3 形态学腐蚀安全踏面通道）；
+   - 新增 `robolab/robolab/tasks/manager_based/parkour/mdp/observations/stair_gt.py`（从前向 `1.50 × 0.60 m @ 0.05 m` 走廊自动提取 6 维特权楼梯真值 `[state_cls, h_step, d_step, theta_yaw, d_next_riser, sigma_gt]`）；
+   - 在 `rsl_rl/rsl_rl/models/encoder_model.py` 新增 `ExplicitBEVHeadModel` 与 `ExplicitBEVEncoderMoEModel`（8 维显式几何头 + 16 维残差头，总输出 `24` 维）；
+   - 在 `rsl_rl/rsl_rl/algorithms/ppo_amp.py` 新增可选 `terrain_aux_cfg` 监督分支（向后兼容阶段零/一），实现 `2605.09944` Eq. 8–9 联合损失并实时上报 `terrain/loss, cls_acc, mae_h_cm, mae_d_cm, mae_riser_cm, mae_yaw_deg`；
+   - 扩展 `symmetry/g1.py`（新增 `compute_symmetric_states_bev` 翻转 BEV y 轴并取反 `theta_yaw`）与 `exporter.py`（支持导出 `bev_explicit_encoder.onnx` + `parkour.onnx`）；
+   - 新增 `g1_parkour_explicit_bev_env_cfg.py`（继承阶段一全部安全踏面与 CBF-RL 机制，梯高课程扩至 `0.05–0.22 m`）、注册 `G1_29DoF-Parkour-ExplicitBEV` / `-Play` 与启动脚本 `scripts/run_g1_explicit_bev_train.sh`；
+   - **实测验证通过**：MJWarp 2 轮训练冒烟零报错（`terrain/cls_acc: 0.602 → 0.711`，`mae_h_cm: 16.6 → 7.49 cm`，CBF-RL 滤波正常激活），且 `ExplicitBEVHeadModel` 通过 ONNX opset-18 导出测试（`37.3 KB`, 输出 `(1, 24)`）。

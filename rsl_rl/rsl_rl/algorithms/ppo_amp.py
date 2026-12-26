@@ -76,9 +76,10 @@ class PPOAMP(PPO):
             bev_group = self.terrain_aux_cfg.get("bev_obs_group", "bev")
             if not hasattr(self._raw_actor, "cnns") or bev_group not in self._raw_actor.cnns:
                 raise ValueError(f"terrain_aux_cfg requires actor.cnns['{bev_group}'].")
+            self._terrain_aux_base_lr = float(self.terrain_aux_cfg.get("learning_rate", 1.5e-4))
             self.terrain_aux_optimizer = resolve_optimizer("adam")(
                 self._raw_actor.cnns[bev_group].parameters(),
-                lr=float(self.terrain_aux_cfg.get("learning_rate", 3.0e-4)),
+                lr=self._terrain_aux_base_lr,
                 weight_decay=float(self.terrain_aux_cfg.get("weight_decay", 1.0e-5)),
             )
 
@@ -120,11 +121,20 @@ class PPOAMP(PPO):
         super().process_env_step(obs, self.rewards_lerp, dones, extras)
 
     def update(self) -> dict[str, float]:
-        # Run terrain auxiliary supervision BEFORE super().update() clears rollout storage!
-        terrain_metrics = self._update_terrain_aux() if self.terrain_aux_cfg is not None else {}
+        # Snapshot BEV + terrain_gt BEFORE super().update() clears rollout storage,
+        # then update terrain_aux AFTER super().update() so PPO never sees an artificially
+        # shifted actor distribution / KL spike on epoch 0!
+        terrain_snap = None
+        if self.terrain_aux_cfg is not None:
+            bev_group = self.terrain_aux_cfg.get("bev_obs_group", "bev")
+            gt_group = self.terrain_aux_cfg.get("gt_obs_group", "terrain_gt")
+            obs_all = self.storage.observations.flatten(0, 1)
+            terrain_snap = (obs_all[bev_group].detach().clone(), obs_all[gt_group].detach().clone())
+
         metrics = super().update()
         metrics.update(self._update_discriminator())
-        metrics.update(terrain_metrics)
+        if terrain_snap is not None:
+            metrics.update(self._update_terrain_aux(*terrain_snap))
         if self._reward_statistics:
             means = torch.stack(self._reward_statistics).mean(0).tolist()
             metrics.update(dict(zip(("amp/task_reward", "amp/style_reward", "amp/mixed_reward"), means)))
@@ -135,26 +145,26 @@ class PPOAMP(PPO):
             metrics.update({f"moe/actor/{key}": value for key, value in stats.items()})
         return metrics
 
-    def _update_terrain_aux(self) -> dict[str, float]:
-        """Supervised update of the Stage-2 ExplicitBEV encoder (arXiv:2605.09944 Eq. 8-9)."""
+    def _update_terrain_aux(self, bev_all: torch.Tensor, gt_all: torch.Tensor) -> dict[str, float]:
+        """Post-PPO supervised update of the Stage-2 ExplicitBEV encoder (arXiv:2605.09944 Eq. 8-9)."""
         cfg = self.terrain_aux_cfg
         bev_group = cfg.get("bev_obs_group", "bev")
-        gt_group = cfg.get("gt_obs_group", "terrain_gt")
         encoder = self._raw_actor.cnns[bev_group]
 
-        alpha = float(cfg.get("alpha", 1.0))
+        alpha = float(cfg.get("alpha", 0.5))
         lam_cls = float(cfg.get("lambda_cls", 0.6))
         lam_h = float(cfg.get("lambda_h", 1.0))
         lam_d = float(cfg.get("lambda_d", 1.0))
         lam_riser = float(cfg.get("lambda_riser", 1.0))
         lam_yaw = float(cfg.get("lambda_yaw", 0.5))
         lam_conf = float(cfg.get("lambda_conf", 0.5))
-        max_grad_norm = float(cfg.get("max_grad_norm", 1.0))
-        num_epochs = int(cfg.get("num_epochs", 2))
+        max_grad_norm = float(cfg.get("max_grad_norm", 0.5))
+        num_epochs = int(cfg.get("num_epochs", 1))
 
-        obs_all = self.storage.observations.flatten(0, 1)
-        bev_all = obs_all[bev_group]
-        gt_all = obs_all[gt_group]
+        eff_aux_lr = min(self._terrain_aux_base_lr, max(3.0 * float(self.learning_rate), 3.0e-5))
+        for pg in self.terrain_aux_optimizer.param_groups:
+            pg["lr"] = eff_aux_lr
+
         n_total = bev_all.shape[0]
         batch_size = max(1, n_total // max(self.num_mini_batches, 1))
 

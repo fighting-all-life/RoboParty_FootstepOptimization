@@ -149,6 +149,9 @@ class ParkourEnv(AmpEnv):
 
             in_contact = torch.norm(contact_forces_all[:, c_idx, :], dim=-1) > cbf_cfg.contact_threshold
             active = (max_pen > 1e-4) & (~in_contact)  # Only filter SWING leg near an edge
+            min_lvl = int(getattr(cbf_cfg, "min_terrain_level", 0))
+            if min_lvl > 0 and hasattr(self.scene.terrain, "terrain_levels"):
+                active = active & (self.scene.terrain.terrain_levels >= min_lvl)
             if not torch.any(active):
                 continue
 

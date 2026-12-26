@@ -82,10 +82,13 @@ class Conv2dHeadModel(nn.Module):
 class ExplicitBEVHeadModel(nn.Module):
     """Stage-2 BEV CNN encoder with dual Explicit Stair Geometry + Residual heads (arXiv:2605.09944+).
 
+    Uses GroupNorm (not BatchNorm2d) so feature distributions are 100% invariant to batch size
+    across rollout collection (B=2048), symmetry-augmented PPO updates (B=24576), and ONNX inference (B=1).
+
     Explicit head outputs (8 dims):
       [p_flat, p_up, p_down, h_step, d_step, theta_yaw, d_next_riser, sigma_conf]
-    Residual head outputs (``residual_dim`` dims, default 16):
-      compact non-periodic terrain cues for ramps, gaps, and irregular transitions.
+    Residual head outputs (``residual_dim`` dims, default 48):
+      LayerNorm-stabilized non-periodic terrain cues for ramps, gaps, and irregular transitions.
     """
 
     def __init__(
@@ -98,9 +101,10 @@ class ExplicitBEVHeadModel(nn.Module):
         hidden_sizes: list[int] = (128,),
         num_classes: int = 3,
         num_reg_params: int = 4,  # h_step, d_step, theta_yaw, d_next_riser
-        residual_dim: int = 16,
+        residual_dim: int = 48,
         nonlinearity: str = "elu",
-        use_batchnorm: bool = True,
+        norm_type: str = "group",  # "group" (recommended for RL) | "none" | "batch"
+        num_groups: int = 8,
         **unused_kwargs,
     ) -> None:
         super().__init__()
@@ -112,8 +116,14 @@ class ExplicitBEVHeadModel(nn.Module):
         layers: list[nn.Module] = []
         in_channels = [image_shape[0], *list(channels)[:-1]]
         for in_ch, out_ch, k, s, p in zip(in_channels, channels, kernel_sizes, strides, paddings):
-            layers.append(nn.Conv2d(in_ch, out_ch, kernel_size=k, stride=s, padding=p, bias=not use_batchnorm))
-            if use_batchnorm:
+            use_bias = norm_type == "none"
+            layers.append(nn.Conv2d(in_ch, out_ch, kernel_size=k, stride=s, padding=p, bias=use_bias))
+            if norm_type == "group":
+                g = min(int(num_groups), int(out_ch))
+                while out_ch % g != 0 and g > 1:
+                    g -= 1
+                layers.append(nn.GroupNorm(g, out_ch))
+            elif norm_type == "batch":
                 layers.append(nn.BatchNorm2d(out_ch))
             layers.append(resolve_nn_activation(nonlinearity))
         self.conv = nn.Sequential(*layers)
@@ -125,15 +135,18 @@ class ExplicitBEVHeadModel(nn.Module):
         in_f = conv_dim
         for h_dim in hidden_sizes:
             trunk_layers.append(nn.Linear(in_f, int(h_dim)))
+            trunk_layers.append(nn.LayerNorm(int(h_dim)))
             trunk_layers.append(resolve_nn_activation(nonlinearity))
             in_f = int(h_dim)
         self.trunk = nn.Sequential(*trunk_layers)
         feat_dim = in_f
+
         self.cls_head = nn.Linear(feat_dim, self.num_classes)
         self.reg_head = nn.Linear(feat_dim, self.num_reg_params)
         self.conf_head = nn.Linear(feat_dim, 1)
         self.residual_head = nn.Sequential(
             nn.Linear(feat_dim, self.residual_dim),
+            nn.LayerNorm(self.residual_dim),
             resolve_nn_activation(nonlinearity),
         )
 
@@ -153,7 +166,6 @@ class ExplicitBEVHeadModel(nn.Module):
         feat = self._encode_features(x)
         cls_logits = self.cls_head(feat)
         reg_raw = self.reg_head(feat)
-        # Physical bounding: h_step >= 0, d_step >= 0, theta_yaw in (-pi/2, pi/2), d_next_riser >= 0
         h_step = F.softplus(reg_raw[:, 0:1])
         d_step = F.softplus(reg_raw[:, 1:2])
         theta_yaw = 1.5707963 * torch.tanh(reg_raw[:, 2:3])

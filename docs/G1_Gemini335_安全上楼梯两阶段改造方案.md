@@ -102,7 +102,13 @@ $$\Delta_{\text{land}} = \sqrt{\big(k\,\sigma_{\text{eff}}\cos 35^\circ\big)^2 +
    - 每个关节在世界系的旋转轴 $\hat{\omega}_j = R(q_{b_j})\,\hat{a}_j$，脚尖最危点 $p_{\text{crit}}$ 的雅可比列即 $J_j = \hat{\omega}_j \times (p_{\text{crit}} - p_{b_j}) \in \mathbb{R}^3$；
    - 仅当某侧脚处于**摆动相**（`contact_force < 1.0 N`）且 `dist < 0.08 m` 时才激活该侧 6 关节闭式投影，支撑腿、腰、双臂零改动；
    - **部署/导出时自动关闭滤波器**（`G1ParkourSafeEnvCfg_PLAY` 中 `enable_train_cbf_filter = False`），保证 Sim2Sim 与实机 `actor.onnx` 零运行开销。
-3. **精调超参建议**：
+3. **脚底几何与“脚踝中心防后翻生死线”（标准楼梯 vs 窄楼梯预设）**：
+   - Unitree G1 真实脚底尺寸（以脚踝转轴 `ankle_roll_link` 为原点 `x = 0`）：脚后跟端 `-5.5 cm`、**脚踝中心 `0.0 cm`（防后翻生死线）**、脚掌几何中心 `+3.5 cm`、脚尖端 `+12.5 cm`。
+   - 仅保“脚掌心（`+3.5 cm`）进棱边 1 cm”会导致脚踝中心悬空在台阶外 `2.5 cm`（脚后跟悬空 `8 cm`），上阶质心前移时 ZMP 位于脚踝附近，仅 `50 N·m` 峰值的 G1 踝关节极易后仰摔倒；工程底线必须是**脚踝中心伸入台阶内 `≥ 1.5–2.0 cm`**（允许脚后跟末端轻微悬空 `2–3.5 cm`）。
+   - 参数对应关系（已写入 `g1_parkour_safe_env_cfg.py`）：
+     - **标准 `28–30 cm` 楼梯（默认）**：`core_x_bounds = (-0.055, +0.065)`、`min_flat_ratio = 0.85`（逼出最稳的全脚掌落脚）；
+     - **户外窄楼梯（`22–24 cm` 踏深可选预设）**：将 `core_x_bounds` 收紧至 `(-0.02, +0.08)`（死守脚踝中心到前掌核心）、`min_flat_ratio` 放宽至 `0.78`，保脚踝绝不悬空且允许脚跟末端微露 `2–3 cm`。
+4. **精调超参建议**：
    - 使用 `--no-resume_optimizer_state` 重置 Adam 动量，避免旧任务 Critic/Actor 一阶矩造成初期剧烈震荡；
    - 已实测确认 RSL-RL 的 `--max_iterations` 为**续训增量轮数**（如从 `model_10000.pt` 启动 `--max_iterations=6000` 会跑 `10000 → 16000` 轮）。
 
@@ -137,18 +143,20 @@ CUDA_VISIBLE_DEVICES=2 PYTHONUNBUFFERED=1 .venv/bin/python \
    - 取 Gemini 335 深度图（训练中降采样至 `80×45` 或 `64×36`，实机从 `848×480` 中心裁切降采样，**与 `raw_depth` 标定内参严格对齐**）；
    - 按 `xyz_torso = T_torso_depth @ [(u-cx)z/fx, (v-cy)z/fy, z, 1]` 变到躯干系；
    - 乘以仅含 `roll/pitch`（剥离 `yaw`）的机载 IMU 旋转矩阵 $R_{\text{rp}}$，得到**重力对齐的机器人中心水平坐标系**下的局部点集。
-2. **短时滑动窗口补齐 `0.67 m` 脚下盲区（零 LiDAR 依赖）**：
-   - 维护一个 `0.8 s`（`4–8` 关键帧）的短时历史局部高程缓存；每帧用机载 `IMU + 支撑脚 FK 里程计`（仅需短时 `Δx, Δy, Δz, Δyaw`，不建全局地图，漂移不累积）将上一帧 BEV 栅格双线性搬移到当前机器人中心并做加权融合；
-   - *可选扩展*：若实机启用 G1 机载 Livox Mid-360，可直接用 PolygMap 的 `Point-LIO + FK` 互补滤波位姿替代纯 FK 增量，将盲区递推误差进一步压至 `< 1 cm`。
-3. **6 通道机器人中心局部 BEV 张量 $F_{\text{BEV}} \in \mathbb{R}^{6 \times 50 \times 25}$**：
-   - 空间范围：前向 `x ∈ [-0.30, +1.70] m`（覆盖脚后跟到前方 5–6 级台阶），横向 `y ∈ [-0.50, +0.50] m`，网格分辨率 `0.04 m`（`50 × 25`）；
-   - 6 个通道：
-     - `Ch 0`: `max(z)`（相对骨盆或脚底基线高度）
-     - `Ch 1`: `min(z)`
-     - `Ch 2`: `mean(z)`
-     - `Ch 3`: `max(z) - min(z)`（立面突变/棱边强特征）
-     - `Ch 4`: `valid_density`（有效像素归一化密度，反映黑材质/反光掉点区域）
-     - `Ch 5`: **`eroded_safe_tread`**（借鉴 PolygMap：对局部高度梯度 `< 1.5 cm` 的平坦掩码做 `3×3` 最小池化腐蚀，等价于单侧内缩 `4 cm` 的安全踏面置信图，耗时 `< 0.2 ms`）。
+2. **空间滚动局部高程图补齐 `0.67 m` 脚下盲区（替代旧版固定 `0.8 s` 时间窗，零 LiDAR 依赖）**：
+   - 仅维护 3 个轻量化缓存（`50 × 25`，`4 cm/格`，覆盖 `x ∈ [-0.30, +1.70] m, y ∈ [-0.50, +0.50] m`）：`bev_z_mem`（融合局部高程）、`bev_conf`（每格置信度 `[0, 1]`）、`prev_odom`（上一帧重力对齐骨盆位姿 `(x, y, z, yaw)`）；
+   - **Step 1 位姿增量**：仿真训练直接取骨盆真实增量并叠加 `1.5%` 比例平移漂移 + `±0.2°` 航向抖动；实机部署节点（`scripts/deploy_g1_bev_rolling_preprocess.py`）采用 **IMU yaw + 支撑脚 FK 里程计（Leg Odometry）**，选触地力最大的支撑脚为临时固定锚点反推 $\Delta p = -(p_{\text{foot}, t} - p_{\text{foot}, t-1})$（带切换滞回防跳变）；
+   - **Step 2 静止冻结门控（防反复插值糊棱 & 防原地忘台阶）**：计算 $ds = \sqrt{\Delta x^2 + \Delta y^2 + \Delta z^2} + 0.3|\Delta\text{yaw}|$；当 $ds < 2\text{ mm}$ 时跳过整图搬移重采样、锚定 `prev_odom` 且冻结盲区 `bev_conf` 不衰减（原地站立 3 秒仍保持 `1.00` 置信度与 `14.0 cm` 锐利棱边），仅刷新当前可见前方格；
+   - **Step 3 空间滚动搬移与防重影融合（$ds \ge 2\text{ mm}$）**：使用 `F.grid_sample(..., mode="nearest", padding_mode="zeros")` 按 `(-Δx, -Δy, -Δyaw)` 反向搬移并统一减去 $\Delta z$（严禁 bilinear 防止将陡崖糊成假半阶；移出 `x < -0.30 m` 脚后跟后方的格子自然清零淘汰）。当前帧有效格若与旧值差 `< 3 cm` 按 `0.7*新 + 0.3*旧` 平滑、差 `≥ 3 cm` 立刻覆写防重影且 `bev_conf = 1.0`；盲区格完整保留历史高度并按移动距离缓慢衰减 `bev_conf *= exp(-ds / 1.5)`（走完 `0.75 m` 仍保留 `~0.61` 高置信度）；
+   - **Step 4 后处理生成 6 通道 BEV**：对 `bev_z_mem` 做有效掩码感知的 `3×3` 中值滤波（抹除孤立单点坏点且不腐蚀视野边界）→ 计算局部高差并生成平坦度掩码（`|Δz| ≤ 1.8 cm` 且 `bev_conf > 0.15`）→ `3×3` 形态学腐蚀输出安全踏面核心通道；
+   - *可选扩展*：若实机启用 Livox Mid-360，可通过 `external_odom` 参数无缝注入 `Point-LIO + FK` 融合位姿。
+3. **6 通道机器人中心局部 BEV 张量 $F_{\text{BEV}} \in \mathbb{R}^{6 \times 50 \times 25}$**（输出端统一按最低支撑脚底归零 `z = 0`）：
+   - `Ch 0`：`z_local_max`（`3×3` 有效邻域局部最高高程）
+   - `Ch 1`：`z_local_min`（`3×3` 有效邻域局部最低高程）
+   - `Ch 2`：`z_median`（`3×3` 中值滤波去噪后的局部高程面）
+   - `Ch 3`：`local_dz = z_local_max - z_local_min`（立面陡崖/棱边强特征，平踏面趋近 `0`）
+   - `Ch 4`：`bev_conf`（空间滚动置信度 `[0, 1]`，视野内 `1.0`、盲区 `exp(-ds / 1.5)`、越界清 `0`）
+   - `Ch 5`：`eroded_safe`（`|Δz| ≤ 1.8 cm` 平坦掩码经 `3×3` 形态学腐蚀后的安全踏面核心）。
 
 ### 4.2 网络架构与显式楼梯几何监督头（`2605.09944` 增强版）
 
@@ -156,18 +164,18 @@ CUDA_VISIBLE_DEVICES=2 PYTHONUNBUFFERED=1 .venv/bin/python \
 
 ```text
 F_BEV (6 × 50 × 25)
-  └─► Lightweight Conv2D + BN + ELU Backbone (3层下采样) ──► F_enc (128 × 6 × 3)
-        ├─► [显式楼梯几何监督头 MLP] ──► z_hat = [s_t(3类logits), h_step, d_step, theta_yaw, d_next_riser, sigma_conf]  (8维)
-        └─► [局部非结构残差头 MLP]   ──► e_res (16维，兼容斜坡/平台/沟壑等非标准楼梯)
+  └─► Lightweight Conv2D + GroupNorm(8) + ELU Backbone (3层下采样) ──► Trunk + LayerNorm (128)
+        ├─► [显式楼梯几何监督头 MLP] ──► z_hat = [s_t(3类probs), h_step, d_step, theta_yaw, d_next_riser, sigma_conf]  (8维)
+        └─► [局部非结构残差头 + LN]  ──► e_res (48维，兼容斜坡/平台/沟壑等非标准楼梯)
                                               │
-        Proprioception (8帧历史) ─────────────┼──► Actor MLP [512, 256, 128] ──► 29-DoF 关节目标
+        Proprioception (8帧历史) ─────────────┼──► 4-Expert MoE Actor [256, 128, 64] ──► 29-DoF 关节目标
 ```
 
-- **相较 `2605.09944` 原文的关键增强**：
-  - 保留原 4 维周期参数 `[s_t ∈ {flat, up, down}, h_step, d_step, theta_yaw]`；
-  - **新增 `d_next_riser`**（躯干前方最近一级台阶前沿的水平距离，补齐相位信息，直接辅助踩准踏面与提前起脚）；
-  - **新增 `sigma_conf`**（基于当前有效像素率与高程残差，让策略按不确定度动态放大过棱裕量）；
-  - **保留 `16` 维低维残差特征 `e_res`**（防止纯参数化表示在遭遇非周期台阶、斜坡或过渡平台时信息丢失）。
+- **相较 `2605.09944` 原文及 v1 的关键增强（v2 稳定起飞版）**：
+  - 保留原 4 维周期参数 `[s_t ∈ {flat, up, down}, h_step, d_step, theta_yaw]`，并新增 `d_next_riser`（最近立面相位）与 `sigma_conf`（前向走廊置信度）；
+  - **用 `GroupNorm(8)` + `LayerNorm` 替代 `BatchNorm2d`**，消除 rollout (`B=2048`)、对称增广 PPO (`B=24576`) 与 ONNX 实机 (`B=1`) 的批统计漂移（实测 `max_diff = 2.03e-6`），并将 `e_res` 扩至 `48` 维（总输出 `56` 维）；
+  - **将 `terrain_aux` 辅助监督移至 PPO `super().update()` 之后执行并耦合适应性学习率**（`eff_aux_lr = min(1.5e-4, max(3*ppo_lr, 3e-5))`, `alpha=0.5`, `num_epochs=1`），确保 PPO epoch-0 零额外 KL 尖峰；
+  - **从头训练安全课程化 + `min_terrain_level=1` CBF 门控**：初始安全权重对齐 Baseline 温和起步，`tracking_exp_vel_xy > 0.75` 后平滑拉升至完整 SafeStair 强度，单个环境晋级楼梯（`terrain_levels >= 1`）后才激活 6-DoF 摆动腿 CBF 滤波。
 
 ### 4.3 特权真值自动标注与三阶段联合训练策略
 
@@ -184,12 +192,13 @@ F_BEV (6 × 50 × 25)
   2. **Phase 2.2（BEV 编码器监督蒸馏，`5000–7000` 轮）**：冻结或低学习率微调 Actor，开启完整 Gemini 335 噪声/丢点/延迟/外参扰动，单独监督训练 `bev_encoder` 使实测估计误差达到 `MAE(h) < 0.8 cm, MAE(d) < 1.0 cm, MAE(d_riser) < 1.2 cm`；
   3. **Phase 2.3（端到端联合微调，`7000–18000` 轮）**：放开全网络按 $\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{PPO}} + \mathcal{L}_{\text{terrain}}$ 联合优化，并逐步撤除仿真特权，导出 `0-bev_encoder.onnx` + `actor.onnx`。
 
-### 4.4 阶段二代码改造清单（全部已实现并通过 MJWarp + ONNX 导出验证）
+### 4.4 阶段二代码改造清单（全部已实现并通过 MuJoCo FK + MJWarp + ONNX 验证）
 
-1. `robolab/robolab/tasks/manager_based/parkour/mdp/observations/bev_exteroception.py`（已实现）：GPU 向量化深度图反投影 → IMU 重力对齐 + 最低脚底归零 → `0.8 s` 短时滑动窗口局部 `2.5D` BEV（`6 × 50 × 25` 含 3×3 形态学腐蚀安全踏面）；
-2. `robolab/robolab/tasks/manager_based/parkour/mdp/observations/stair_gt.py`（已实现）：从前向 `1.50 × 0.60 m @ 0.05 m` 特权走廊自动提取 6 维楼梯几何真值 `[state_cls, h_step, d_step, theta_yaw, d_next_riser, sigma_gt]`；
-3. `rsl_rl/rsl_rl/models/encoder_model.py` & `rsl_rl/rsl_rl/algorithms/ppo_amp.py`（已实现）：新增 `ExplicitBEVHeadModel` / `ExplicitBEVEncoderMoEModel`（8 维显式几何 + 16 维残差，共 `24` 维），在 `PPOAMP` 增加可选 `terrain_aux_cfg` 联合监督分支（实时上报 `terrain/cls_acc, mae_h_cm, mae_d_cm, mae_riser_cm, mae_yaw_deg`）；
-4. `robolab/robolab/tasks/manager_based/parkour/g1_parkour_explicit_bev_env_cfg.py`、`mdp/symmetry/g1.py`、`agents/g1_parkour_agent_cfg.py`、`agents/exporter.py`、`__init__.py`、`scripts/run_g1_explicit_bev_train.sh`（已实现）：继承阶段一全部安全踏面与 CBF-RL 机制，梯高课程扩至 `0.05–0.22 m`，支持 BEV 左右镜像增强与 `bev_explicit_encoder.onnx` + `parkour.onnx` 导出，已注册 `G1_29DoF-Parkour-ExplicitBEV` / `G1_29DoF-Parkour-ExplicitBEV-Play`。
+1. `robolab/robolab/tasks/manager_based/parkour/mdp/observations/bev_exteroception.py`（已升级为空间滚动局部高程图）：维护 `bev_z_mem` / `bev_conf` / `prev_odom` 3 个轻量缓存，支持 `1.5%` 比例平移漂移 + `±0.2°` 航向噪声、`ds < 2 mm` 静止冻结门控、`nearest` 搬移与出界清零、`3 cm` 防重影融合、`exp(-ds / 1.5)` 距离衰减、有效掩码 `3×3` 中值去噪与 `1.8 cm` 平坦腐蚀；
+2. `scripts/deploy_g1_bev_rolling_preprocess.py`（已实现，零 IsaacLab 依赖）：实机/Sim2Sim 独立前处理节点，内置与 `g1_29dof.xml` 误差 `< 4e-16 m` 的双腿 + 腰部精确正运动学、IMU yaw + 最大支撑力脚锚点 Leg Odometry（带防跳变滞回），单步 CPU 耗时 `2.50 ms`，直接输出 `6 × 50 × 25` float32 给 `bev_explicit_encoder.onnx`；
+3. `robolab/robolab/tasks/manager_based/parkour/mdp/observations/stair_gt.py`（已实现）：从前向 `1.50 × 0.60 m @ 0.05 m` 特权走廊自动提取 6 维楼梯几何真值 `[state_cls, h_step, d_step, theta_yaw, d_next_riser, sigma_gt]`；
+4. `rsl_rl/rsl_rl/models/encoder_model.py` & `rsl_rl/rsl_rl/algorithms/ppo_amp.py`（已升级 v2）：`ExplicitBEVHeadModel`（`GroupNorm(8)` + `LayerNorm`，8 维显式几何 + 48 维残差，共 `56` 维）+ `PPOAMP` 后置 LR 耦合 `terrain_aux_cfg`（PPO epoch-0 零额外 KL 污染）；
+5. `robolab/robolab/tasks/manager_based/parkour/g1_parkour_explicit_bev_env_cfg.py`、`parkour_env.py`、`mdp/symmetry/g1.py`、`agents/g1_parkour_agent_cfg.py`、`agents/exporter.py`、`__init__.py`、`scripts/run_g1_explicit_bev_train.sh`（已升级 v2）：安全奖励从零温和起步课程化 + `min_terrain_level=1` 摆动腿 CBF 门控，支持 BEV 左右镜像增强与 `bev_explicit_encoder.onnx` + `parkour.onnx` 导出。
 
 ### 4.5 阶段二启动命令（第二张空卡直接从头训练）
 

@@ -12,7 +12,7 @@
 | :--- | :--- | :--- | :--- |
 | **`original`** | 原版 | 上游 `Roboparty/roboparty_train`（含 `robolab`、`rsl_rl`），支持 RPO / RP1 | 对照原版基线、核对代码 diff |
 | **`g1-gemini335`** | 替换 Unitree G1 + Gemini 335 版 | 完成 Unitree G1 29-DoF 建模、16 条 AMP 动作重定向、头部 35° Gemini 335 深度相机标定与外壳惯量建模、左右对称增强、独立 MuJoCo Sim2Sim 脚本 | 从零训练 G1 Parkour 基线（`G1_29DoF-Parkour`） |
-| **`footstep-optimization`** *(默认分支)* | **台阶踏空与摆动碰撞优化版（阶段一 + 阶段二全量代码）** | 在 `g1-gemini335` 基础上同时落地**阶段一（SafeStair）**与**阶段二（ExplicitBEV）**完整代码：Cipriano R1 膨胀脚印安全踏面、PolygMap 形态学腐蚀安全踏面、CBF-RL 训练期摆动腿 6-DoF 闭式双机制、RSS 动态安全裕量、重力对齐 2.5D BEV（`6×50×25` + `0.8 s` 短时滑窗补盲）与 `2605.09944` 增强版显式楼梯几何监督头（`PPOAMP` 联合训练 + ONNX 导出） | 阶段一无缝续训（`G1_29DoF-Parkour-SafeStair`）与阶段二从头训练（`G1_29DoF-Parkour-ExplicitBEV`） |
+| **`footstep-optimization`** *(默认分支)* | **台阶踏空与摆动碰撞优化版（阶段一 + 阶段二 v2 全量代码）** | 在 `g1-gemini335` 基础上同时落地**阶段一（SafeStair）**与**阶段二 v2（ExplicitBEV + 空间滚动局部高程图）**完整代码：Cipriano R1 膨胀脚印安全踏面（含脚踝中心防后翻红线）、PolygMap 形态学腐蚀安全踏面、CBF-RL 训练期摆动腿 6-DoF 闭式双机制、RSS 动态安全裕量、3 缓存空间滚动局部高程图（`ds < 2 mm` 静止冻结 + `nearest` 搬移 + `3×3` 中值去噪 + 实机 Leg Odometry 前处理节点）与 `GroupNorm` 显式楼梯几何监督头（后置 LR 耦合 `PPOAMP` + 安全课程化 + ONNX 导出） | 阶段一无缝续训（`G1_29DoF-Parkour-SafeStair`）、阶段二从头训练（`G1_29DoF-Parkour-ExplicitBEV`）与实机前处理部署 |
 
 快速查看相邻版本完整代码改动：
 ```bash
@@ -57,7 +57,7 @@ git diff g1-gemini335..footstep-optimization --stat
 
 1. **防踏空（Stance 安全踏面）**：
    - **修复静态踩棱逃逸 bug**（`rewards.py`）：`volume_points_penetration_feet` 增加 `static_vel_floor=0.35` 与 `subtract_tolerance=True`，脚静止踩死在棱边上不再因速度归零逃避惩罚；
-   - **Cipriano R1 膨胀脚印安全踏面**（`feet_tread_safe_margin`）：将足底 `1 cm` 射线扩至 `0.22 × 0.06 m`（前后各外扩 `2 cm`），对脚心/脚跟区域施加重权高差平坦度惩罚（`|z_ray - z_sole| > 1.8 cm`）与物理脚底有效平坦支撑占比 `< 85%` 惩罚。
+   - **Cipriano R1 膨胀脚印安全踏面与脚踝中心防后翻红线**（`feet_tread_safe_margin`）：将足底 `1 cm` 射线扩至 `0.22 × 0.06 m`（前后各外扩 `2 cm`），死守 G1 脚踝转轴中心（`x = 0.0 cm`，后跟 `-5.5 cm` / 足心 `+3.5 cm` / 脚尖 `+12.5 cm`）落入踏面内 `≥ 1.5–2 cm`；标准 `28–30 cm` 楼梯默认 `core_x_bounds=(-0.055, +0.065), min_flat_ratio=0.85`，窄梯（`22–24 cm`）可选收紧至 `(-0.02, +0.08), 0.78`。
 2. **防摆动磕碰（Swing 过棱净空 — CBF-RL 双机制）**：
    - **补齐脚尖上表面检测体素**：`SAFE_FEET_VOLUME_POINTS_GRID` 的 Z 范围从 `[-0.035, -0.015] m` 扩至 `[-0.035, +0.020] m`（6 层），完整包络脚尖前上缘与脚背；
    - **8 cm 前瞻棱边包络**：`edges.cylinder_radius = 0.08 m`（脚底惩罚 `tolerance=0.045` → 有效半径 `3.5 cm`，膝部 `tolerance=0.060` → 有效半径 `2.0 cm`），使 CBF 屏障在距棱 `8 cm` 处即可提前生效；
@@ -66,10 +66,11 @@ git diff g1-gemini335..footstep-optimization --stat
 3. **RSS 动态安全裕量与 Gemini 335 真实域随机化**：
    - 采用 35° 俯角分解 + 独立误差 RSS 合成 + 本体运动学补偿后的残余延迟 $\tau_{\text{res}} = 15\text{ ms}$（水平防踢裕量 `3.2–5.6 cm` 动态调节、竖直 `2.6 cm`、踏面内缩 `~3.0 cm`）；
    - 升级相机噪声管道：`noise_std=0.015` + `PixelFailureNoiseCfg` 丢点 + `delayed_frame_ranges=(1, 3)`（`20–60 ms`）+ 标定支架外参扰动（`±1.5 cm`, `roll/yaw ±2°`, `pitch ±3°`）。
-4. **阶段二（ExplicitBEV，已完整实现并通过 MJWarp + ONNX 导出验证）**：
-   - **GPU 向量化重力对齐局部 2.5D BEV**（`bev_exteroception.py`）：按本机标定 `T_torso_depth` 将 Gemini 335 完整 `64×36` 米制深度图反投影并做 IMU 重力对齐 + 最低脚底归零，`0.8 s` 滑动窗口（`F.grid_sample` + 衰减 `0.94`）填补脚下 `0.67 m` 盲区，输出 `6 × 50 × 25`（`max_z, min_z, mean_z, range_z, valid_density, eroded_safe_tread`）；
+4. **阶段二 v2（ExplicitBEV + 空间滚动局部高程图 + 实机 Leg Odometry 节点，已实机 GPU 验证稳定起飞）**：
+   - **空间滚动局部高程图（替代旧版固定 `0.8 s` 时间窗）**（`bev_exteroception.py`）：仅维护 `bev_z_mem` / `bev_conf` / `prev_odom` 3 个轻量化缓存（`50×25 @ 4 cm`），覆盖 `x ∈ [-0.30, +1.70] m, y ∈ [-0.50, +0.50] m`；支持训练期 `1.5%` 比例平移漂移 + `±0.2°` 航向抖动、`ds < 2 mm` 静止冻结门控（站立 3 秒盲区零衰减/棱边零模糊）、`grid_sample(..., mode="nearest", padding_mode="zeros")` 防糊搬移与脚后跟越界自然清零、`3 cm` 防重影融合（`< 3 cm` 按 `0.7/0.3` 平滑，`≥ 3 cm` 立刻覆写）、`exp(-ds / 1.5)` 距离衰减、有效掩码 `3×3` 中值去噪与 `|Δz| ≤ 1.8 cm` 平坦 + `3×3` 形态学腐蚀；
+   - **独立实机 / Sim2Sim 前处理节点**（`scripts/deploy_g1_bev_rolling_preprocess.py`）：零 IsaacLab 依赖，内置与 `g1_29dof.xml` 误差 `< 4e-16 m` 的双腿/腰部精确正运动学 + **IMU yaw + 最大支撑力脚锚点 Leg Odometry**，CPU 单步仅 `2.50 ms`，直接输出 `6 × 50 × 25` float32 喂给 `bev_explicit_encoder.onnx`；
    - **自动特权楼梯真值提取**（`stair_gt.py`）：从前向高程走廊自动提取 6 维真值 `[state_cls, h_step, d_step, theta_yaw, d_next_riser, sigma_gt]`；
-   - **双头显式几何编码器 + 联合监督损失**（`rsl_rl` `ExplicitBEVEncoderMoEModel` + `PPOAMP._update_terrain_aux`）：输出 8 维显式几何 + 16 维残差特征（共 `24` 维），端到端记录 `terrain/loss, cls_acc, mae_h_cm, mae_d_cm, mae_riser_cm, mae_yaw_deg`，并扩展 `compute_symmetric_states_bev` 与 `exporter.py`（导出 `bev_explicit_encoder.onnx` + `parkour.onnx`）。
+   - **批不变 `GroupNorm` 双头编码器 + 后置 LR 耦合监督 + 安全课程化**（`encoder_model.py` + `ppo_amp.py` + `parkour_env.py`）：用 `GroupNorm(8)` + `LayerNorm` 替代 `BatchNorm2d`（`B=8/B=1/eval` 一致性 `max_diff = 2.03e-6`），残差特征扩至 `48` 维（总输出 `56` 维）；将 `_update_terrain_aux` 移至 PPO `super().update()` 之后并耦合适应性学习率，彻底消除 epoch-0 伪 KL 尖峰（`ep0_KL = 0.0`）；从头训练初始安全权重对齐 Baseline 温和起步，`tracking_exp_vel_xy > 0.75` 后课程拉升，且 `Stage2SafeStairCbfCfg(min_terrain_level=1)` 仅在晋级楼梯后激活摆动腿 CBF 滤波。
 
 ---
 
@@ -216,33 +217,39 @@ CUDA_VISIBLE_DEVICES=2 PYTHONUNBUFFERED=1 .venv/bin/python \
 
 ---
 
-### 5.5 阶段二：重力对齐 2.5D BEV + 显式楼梯几何监督（`footstep-optimization` 分支，第二张空卡从头训练）
+### 5.5 阶段二 v2：空间滚动局部高程图 + 显式楼梯几何监督（`footstep-optimization` 分支，第二张空卡从头训练）
 
-> **说明**：`G1_29DoF-Parkour-ExplicitBEV` 继承了阶段一全部防踏空 + CBF-RL 防磕碰机制，同时将视觉输入升级为 `6 × 50 × 25` 重力对齐局部 2.5D BEV，并加入 `ExplicitBEVHeadModel` 显式几何监督损失（梯高课程扩至 `0.05–0.22 m`），需在第二张空卡上**从头训练**。
+> **说明**：`G1_29DoF-Parkour-ExplicitBEV` 将视觉输入升级为 `6 × 50 × 25` 空间滚动局部高程图（`bev_z_mem / bev_conf / prev_odom` + `2 mm` 静止冻结 + `nearest` 搬移 + `3×3` 中值去噪），配合 `GroupNorm` 双头显式几何编码器（56 维）、后置 LR 耦合 `terrain_aux` 监督以及温和起步的安全课程化 + `min_terrain_level=1` CBF 门控（梯高课程 `0.05–0.22 m`），在第二张空卡上**从头训练**。
 
-#### ① 一键启动阶段二训练（第二张空卡）
+#### ① 一键启动阶段二训练（以 GPU 6 为例）
 ```bash
 # 方式 A：使用封装脚本（推荐）
 GPU_ID=6 NUM_ENVS=2048 MAX_ITERS=20000 bash scripts/run_g1_explicit_bev_train.sh
 
-# 方式 B：配合 trainreg 在 tmux 中启动（替换 <GPU_ID> 为空卡编号）
+# 方式 B：配合 trainreg 在 tmux 中启动（替换 <GPU_ID> 为空卡编号，例如 6）
 trainreg run -- env \
-  CUDA_VISIBLE_DEVICES=<GPU_ID> \
+  CUDA_VISIBLE_DEVICES=6 \
   PYTHONUNBUFFERED=1 \
   .venv/bin/python robolab/scripts/rsl_rl/train.py \
   --task=G1_29DoF-Parkour-ExplicitBEV \
   --viz=none --logger=tensorboard \
   --num_envs=2048 --max_iterations=20000 \
-  2>&1 | tee -a repro_logs/g1_parkour_explicit_bev_trainreg.log
+  2>&1 | tee -a repro_logs/g1_parkour_explicit_bev_v2_trainreg.log
 ```
-训练日志与权重独立落盘在：`logs/rsl_rl/g1_29dof_parkour_gemini335_explicit_bev/<timestamp>/`，TensorBoard 可实时监控 `terrain/cls_acc`、`terrain/mae_h_cm`、`terrain/mae_d_cm`、`terrain/mae_riser_cm`、`terrain/mae_yaw_deg`。
+训练日志与权重独立落盘在：`logs/rsl_rl/g1_29dof_parkour_gemini335_explicit_bev/<timestamp>/`，TensorBoard 可实时监控 `Loss/learning_rate`、`terrain/cls_acc`、`terrain/mae_h_cm`、`terrain/mae_d_cm`、`terrain/mae_riser_cm`、`terrain/mae_yaw_deg` 及 7 项安全课程权重。
 
 #### ② 阶段二回放与 ONNX 导出（自动导出 `bev_explicit_encoder.onnx` 与 `parkour.onnx`）
 ```bash
-CUDA_VISIBLE_DEVICES=<GPU_ID> PYTHONUNBUFFERED=1 .venv/bin/python \
+CUDA_VISIBLE_DEVICES=6 PYTHONUNBUFFERED=1 .venv/bin/python \
   robolab/scripts/rsl_rl/play.py \
   --task=G1_29DoF-Parkour-ExplicitBEV-Play \
   --num_envs=1 --checkpoint=latest --viz=none --deterministic
+```
+
+#### ③ 实机 / Sim2Sim 空间滚动高程图前处理节点自检（零 IsaacLab 依赖）
+```bash
+# 运行独立 Leg Odometry + 空间滚动局部高程图前处理自测（CPU 单步 ~2.5 ms）
+.venv/bin/python scripts/deploy_g1_bev_rolling_preprocess.py
 ```
 
 完整架构与推导详见：[docs/G1_Gemini335_安全上楼梯两阶段改造方案.md](docs/G1_Gemini335_安全上楼梯两阶段改造方案.md)。

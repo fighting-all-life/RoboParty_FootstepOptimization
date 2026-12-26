@@ -171,6 +171,9 @@ class G1SafeParkourRewardsCfg(ParkourRewardsCfg):
             "flat_tolerance": 0.018,
             "min_flat_ratio": 0.85,
             "contact_threshold": 5.0,
+            # Unitree G1 foot geometry (ankle_roll_link origin x=0): heel=-5.5cm, ankle=0cm (anti-tip redline),
+            # sole_center=+3.5cm, toe=+12.5cm. Standard 28-30cm stairs use core_x_bounds=(-0.055, 0.065) &
+            # min_flat_ratio=0.85; for narrow 22-24cm outdoor stairs, narrow to (-0.02, 0.08) & 0.78.
             "sole_x_bounds": (-0.055, 0.125),
             "core_x_bounds": (-0.055, 0.065),
             "coverage_penalty_scale": 1.5,

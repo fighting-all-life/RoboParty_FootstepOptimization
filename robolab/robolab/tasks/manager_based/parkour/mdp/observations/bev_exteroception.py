@@ -1,18 +1,34 @@
 # Copyright (c) 2025-2026, The RoboLab Project Developers.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Stage-2 GPU-vectorized Orbbec Gemini 335 depth -> gravity-aligned 2.5D local BEV observation.
+"""Stage-2 GPU-vectorized Orbbec Gemini 335 depth -> Spatially Rolling Local 2.5D Elevation Map.
 
-Features:
-  - Exact calibrated Gemini 335 pinhole back-projection into torso_link using nominal T_torso_depth
-    (matching G1_EDU_Gemini335_相机参数.md; simulated extrinsic perturbations naturally create
-    realistic calibration noise for Sim2Real robustness).
-  - Gravity alignment via IMU roll/pitch (decouples torso sway from elevation) and lowest-foot
-    proprioceptive sole zeroing (flat stance floor is always z = 0.0 m).
-  - Short-term sliding-window memory (~0.8 s via F.grid_sample + exponential decay) to fill the
-    0.67 m near-field blind spot directly under the head-mounted 35-deg camera without LiDAR.
-  - 6-channel output F_BEV in R^{6 x H_x x W_y}:
-      [max_z, min_z, mean_z, range_z, valid_density, eroded_safe_tread (PolygMap-inspired)].
+Replaces the legacy fixed-time-window (0.8 s) memory with a lightweight, drift-resilient
+spatially rolling local elevation map (50 x 25 cells @ 4 cm, x in [-0.30, +1.70] m,
+y in [-0.50, +0.50] m) maintaining only 3 per-env caches:
+  1. ``bev_z_mem``  [N, 50, 25]: fused local elevation map in gravity-aligned pelvis frame.
+  2. ``bev_conf``   [N, 50, 25]: per-cell confidence in [0, 1] (1.0 in FOV, distance-decayed in blind spot).
+  3. ``prev_odom``  [N, 4]     : previous gravity-aligned pelvis pose (x, y, z, yaw).
+
+Per-step 4-stage update pipeline:
+  1. Single-step pelvis pose delta (dx, dy, dz, dyaw) + realistic short-horizon odometry noise
+     (1.5% proportional translation drift + +/-0.2 deg yaw jitter during training; 0 in play).
+  2. Stationary freeze gate: ds = sqrt(dx^2 + dy^2 + dz^2) + 0.3 * |dyaw|.
+     If ds < 2 mm, skip map rolling/resampling and freeze blind-spot confidence (prevents 50 Hz
+     blurring of sharp stair edges and forgetting under-foot stairs while standing still).
+  3. Spatial rolling & fusion (when ds >= 2 mm):
+     - Warp (bev_z_mem, bev_conf) by (-dx, -dy, -dyaw) with ``grid_sample(..., mode="nearest",
+       padding_mode="zeros")`` to keep crisp step risers and auto-evict cells behind x < -0.30 m;
+       subtract dz uniformly from valid heights.
+     - Current-frame valid cells: blend 0.7 * new + 0.3 * old if |new - old| < 3 cm, else
+       immediately overwrite with new observation (prevents ghosting); set bev_conf = 1.0.
+     - Blind-spot cells: retain warped elevation and decay confidence by travel distance
+       ``bev_conf *= exp(-ds / 1.5)`` (still ~0.61 after 0.75 m of forward walking).
+  4. Post-processing into 6 x 50 x 25 BEV (foot-sole zeroed):
+     - Valid-aware 3x3 median filter on bev_z_mem to remove isolated bad depth pixels;
+     - Local flatness mask (|dz| <= 1.8 cm & bev_conf > 0.15) -> 3x3 morphological erosion
+       (Channel 5 safe tread core);
+     - Stack [z_local_max, z_local_min, z_median, local_dz, bev_conf, eroded_safe].
 """
 
 from __future__ import annotations
@@ -51,13 +67,54 @@ def _camera_output_tensor(sensor, data_type: str) -> torch.Tensor:
 
 
 def _quat_from_yaw(yaw: torch.Tensor) -> torch.Tensor:
-    """Create world-Z yaw quaternions matching IsaacLab's (w, x, y, z) or (x, y, z, w) via quat_from_euler_xyz."""
+    """Create world-Z yaw quaternions via IsaacLab's quat_from_euler_xyz."""
     zeros = torch.zeros_like(yaw)
     return math_utils.quat_from_euler_xyz(zeros, zeros, yaw)
 
 
+def _wrap_angle(angle: torch.Tensor) -> torch.Tensor:
+    """Wrap angle in radians to [-pi, pi]."""
+    return torch.atan2(torch.sin(angle), torch.cos(angle))
+
+
+def _valid_aware_3x3_stats(
+    z_grid: torch.Tensor,
+    valid_mask: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute exact 3x3 valid-only median, max, and min without empty-cell contamination.
+
+    Args:
+        z_grid: Elevation tensor of shape ``(N, H, W)``.
+        valid_mask: Boolean validity mask of shape ``(N, H, W)``.
+
+    Returns:
+        ``(z_med, z_max, z_min)`` each of shape ``(N, H, W)``, zeroed where ``~valid_mask``.
+    """
+    bsz, h, w = z_grid.shape
+    z_pad = F.pad(z_grid.unsqueeze(1), (1, 1, 1, 1), mode="constant", value=0.0)
+    v_pad = F.pad(valid_mask.float().unsqueeze(1), (1, 1, 1, 1), mode="constant", value=0.0)
+
+    patches_z = F.unfold(z_pad, kernel_size=3).view(bsz, 9, h, w)
+    patches_v = F.unfold(v_pad, kernel_size=3).view(bsz, 9, h, w) > 0.5
+
+    # Exact median over valid neighbors only: push invalid cells to +inf and pick floor((count - 1) / 2)
+    z_for_med = torch.where(patches_v, patches_z, torch.full_like(patches_z, 1e4))
+    z_sorted, _ = torch.sort(z_for_med, dim=1)
+    valid_cnt = patches_v.sum(dim=1, keepdim=True)  # (N, 1, H, W)
+    med_idx = torch.div((valid_cnt - 1).clamp(min=0), 2, rounding_mode="floor")
+    z_med = torch.gather(z_sorted, dim=1, index=med_idx).squeeze(1)
+
+    z_max = torch.where(patches_v, patches_z, torch.full_like(patches_z, -1e4)).amax(dim=1)
+    z_min = torch.where(patches_v, patches_z, torch.full_like(patches_z, 1e4)).amin(dim=1)
+
+    z_med = torch.where(valid_mask, z_med, torch.zeros_like(z_med))
+    z_max = torch.where(valid_mask, z_max, torch.zeros_like(z_max))
+    z_min = torch.where(valid_mask, z_min, torch.zeros_like(z_min))
+    return z_med, z_max, z_min
+
+
 class gemini335_local_bev(ManagerTermBase):
-    """Robot-centric gravity-aligned 2.5D BEV grid with short-term sliding-window memory."""
+    """Robot-centric gravity-aligned 2.5D BEV backed by a spatially rolling local elevation map."""
 
     def __init__(self, cfg: ManagerTermBaseCfg, env: ManagerBasedEnv):
         super().__init__(cfg, env)
@@ -81,12 +138,16 @@ class gemini335_local_bev(ManagerTermBase):
         self.z_clip: float = float(params.get("z_clip", 0.80))
         self.foot_height_offset: float = float(params.get("foot_height_offset", 0.035))
 
-        # Sliding-window memory decay (0.94^40 ~= 0.08 -> ~0.8 s effective window at 50 Hz)
-        self.memory_decay: float = float(params.get("memory_decay", 0.94))
-        self.odom_noise_std_xy: float = float(params.get("odom_noise_std_xy", 0.002))
-        self.odom_noise_std_yaw: float = float(params.get("odom_noise_std_yaw", 0.003))
-        self.flat_range_thresh: float = float(params.get("flat_range_thresh", 0.025))
-        self.flat_grad_thresh: float = float(params.get("flat_grad_thresh", 0.025))
+        # Spatial rolling elevation map parameters
+        self.freeze_ds_thresh: float = float(params.get("freeze_ds_thresh", 0.002))  # 2 mm stationary freeze gate
+        self.yaw_ds_weight: float = float(params.get("yaw_ds_weight", 0.3))          # ds = |dp| + 0.3 * |dyaw|
+        self.conf_decay_dist: float = float(params.get("conf_decay_dist", 1.5))      # exp(-ds / 1.5) -> ~0.61 @ 0.75 m
+        self.fuse_diff_thresh: float = float(params.get("fuse_diff_thresh", 0.03))   # 3 cm anti-ghosting threshold
+        self.fuse_alpha_new: float = float(params.get("fuse_alpha_new", 0.7))        # 0.7 * new + 0.3 * old
+        self.odom_trans_drift_ratio: float = float(params.get("odom_trans_drift_ratio", 0.015))  # 1.5% drift
+        self.odom_yaw_noise_deg: float = float(params.get("odom_yaw_noise_deg", 0.2))            # +/-0.2 deg
+        self.flat_grad_thresh: float = float(params.get("flat_grad_thresh", 0.018))  # |dz| <= 1.8 cm
+        self.flat_conf_thresh: float = float(params.get("flat_conf_thresh", 0.15))
 
         sensor = env.scene.sensors[self.sensor_cfg.name]
         pat = sensor.cfg.pattern_cfg
@@ -113,40 +174,46 @@ class gemini335_local_bev(ManagerTermBase):
         self._ray_dirs_torso = rays_opt @ rot_cam.T  # (HW, 3)
         self._cam_trans_torso = trans_cam.view(1, 1, 3)  # (1, 1, 3)
 
-        # Resolve torso and foot body indices
+        # Resolve pelvis, torso, and foot body indices
         asset = env.scene[self.asset_cfg.name]
         body_map = {name: i for i, name in enumerate(asset.body_names)}
+        self._pelvis_idx = body_map["pelvis"]
         self._torso_idx = body_map["torso_link"]
         self._lfoot_idx = body_map["left_ankle_roll_link"]
         self._rfoot_idx = body_map["right_ankle_roll_link"]
 
         # Precompute BEV cell center coordinates in robot-centric frame (H=nx, W=ny)
         xs = self.x_min + (torch.arange(self.nx, device=self.device, dtype=torch.float32) + 0.5) * self.resolution
-        # Note: y_idx=0 -> y_max (left), y_idx=ny-1 -> y_min (right) so torch.flip(dims=(-1,)) mirrors left<->right cleanly!
+        # y_idx=0 -> y_max (left), y_idx=ny-1 -> y_min (right) so torch.flip(dims=(-1,)) mirrors left<->right cleanly
         ys = self.y_max - (torch.arange(self.ny, device=self.device, dtype=torch.float32) + 0.5) * self.resolution
         grid_x, grid_y = torch.meshgrid(xs, ys, indexing="ij")  # (nx, ny)
-        self._grid_x = grid_x  # (nx, ny)
-        self._grid_y = grid_y  # (nx, ny)
+        self._grid_x = grid_x
+        self._grid_y = grid_y
 
-        # Persistent per-env memory buffers: [max_z, min_z, mean_z, weight]
-        self._mem = torch.zeros((self.num_envs, 4, self.nx, self.ny), device=self.device, dtype=torch.float32)
-        self._prev_pos_w = torch.zeros((self.num_envs, 3), device=self.device, dtype=torch.float32)
-        self._prev_yaw = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
-        self._prev_foot_z = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
+        # === 3 Lightweight Spatial Rolling Map Caches ===
+        # 1. bev_z_mem: fused elevation relative to pelvis z [N, 50, 25]
+        self.bev_z_mem = torch.zeros((self.num_envs, self.nx, self.ny), device=self.device, dtype=torch.float32)
+        # 2. bev_conf: per-cell confidence in [0, 1] [N, 50, 25]
+        self.bev_conf = torch.zeros((self.num_envs, self.nx, self.ny), device=self.device, dtype=torch.float32)
+        # 3. prev_odom: previous gravity-aligned pelvis pose (x, y, z, yaw) [N, 4]
+        self.prev_odom = torch.zeros((self.num_envs, 4), device=self.device, dtype=torch.float32)
+
         self._has_prev = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self._frame_delays = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
 
         # Forward corridor mask for ground-truth BEV validity confidence (x in [0.0, 1.2] m, |y| <= 0.30 m)
         self._fwd_corr_mask = (
             (self._grid_x >= 0.0) & (self._grid_x <= 1.2) & (torch.abs(self._grid_y) <= 0.30)
-        )  # (nx, ny)
+        )
 
         self.reset()
 
     def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
         if env_ids is None or isinstance(env_ids, slice):
             env_ids = torch.arange(self.num_envs, device=self.device)
-        self._mem[env_ids] = 0.0
+        self.bev_z_mem[env_ids] = 0.0
+        self.bev_conf[env_ids] = 0.0
+        self.prev_odom[env_ids] = 0.0
         self._has_prev[env_ids] = False
         lo, hi = self.delayed_frame_ranges
         if hi > lo:
@@ -154,62 +221,123 @@ class gemini335_local_bev(ManagerTermBase):
         else:
             self._frame_delays[env_ids] = lo
 
-    def _warp_memory(
+    def _roll_spatial_memory(
         self,
-        cur_pos_w: torch.Tensor,
-        cur_yaw: torch.Tensor,
-        cur_foot_z: torch.Tensor,
-    ) -> None:
-        """Transform previous local BEV memory into current robot-centric frame via grid_sample."""
+        cur_odom: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Execute Steps 1-3a: pose delta + stationary freeze gate + nearest-neighbor rolling warp.
+
+        Args:
+            cur_odom: Current gravity-aligned pelvis pose ``(x, y, z, yaw)`` of shape ``(N, 4)``.
+
+        Returns:
+            ``(warped_z, warped_conf, moved_mask, ds)``:
+              - ``warped_z``    [N, nx, ny]: rolled & dz-compensated history height (frozen if ``~moved``).
+              - ``warped_conf`` [N, nx, ny]: rolled history confidence (NOT yet distance-decayed).
+              - ``moved_mask``  [N]        : True for envs with valid history and ``ds >= freeze_ds_thresh``.
+              - ``ds``          [N]        : equivalent step motion (meters) for distance-based decay.
+        """
         valid_prev = self._has_prev
         if not torch.any(valid_prev):
-            return
+            self.prev_odom.copy_(cur_odom)
+            self._has_prev[:] = True
+            zeros_m = torch.zeros_like(self.bev_z_mem)
+            return (
+                zeros_m,
+                zeros_m,
+                torch.zeros(self.num_envs, device=self.device, dtype=torch.bool),
+                torch.zeros(self.num_envs, device=self.device, dtype=torch.float32),
+            )
 
-        # Displacement from previous robot frame to current robot frame
-        dp_w = cur_pos_w - self._prev_pos_w  # (N, 3)
-        dyaw = cur_yaw - self._prev_yaw
-        if self.odom_noise_std_xy > 0.0:
-            dp_w = dp_w + torch.randn_like(dp_w) * self.odom_noise_std_xy
-        if self.odom_noise_std_yaw > 0.0:
-            dyaw = dyaw + torch.randn_like(dyaw) * self.odom_noise_std_yaw
+        # 1. Compute true pelvis pose increment in previous gravity-aligned robot frame
+        dp_w = cur_odom[:, :3] - self.prev_odom[:, :3]  # (N, 3)
+        prev_yaw = self.prev_odom[:, 3]
+        dyaw_true = _wrap_angle(cur_odom[:, 3] - prev_yaw)
 
-        # Express current cell centers (grid_x, grid_y) in previous robot frame
-        # p_world = cur_pos + R(cur_yaw) p_cur
-        # p_prev  = R(-prev_yaw) (p_world - prev_pos) = R(-prev_yaw) dp_w + R(dyaw) p_cur
-        cos_p = torch.cos(self._prev_yaw)
-        sin_p = torch.sin(self._prev_yaw)
-        t_prev_x = (cos_p * dp_w[:, 0] + sin_p * dp_w[:, 1]).view(-1, 1, 1)
-        t_prev_y = (-sin_p * dp_w[:, 0] + cos_p * dp_w[:, 1]).view(-1, 1, 1)
+        cos_p = torch.cos(prev_yaw)
+        sin_p = torch.sin(prev_yaw)
+        dx_b = cos_p * dp_w[:, 0] + sin_p * dp_w[:, 1]
+        dy_b = -sin_p * dp_w[:, 0] + cos_p * dp_w[:, 1]
+        dz_b = dp_w[:, 2]
 
-        cos_d = torch.cos(dyaw).view(-1, 1, 1)
-        sin_d = torch.sin(dyaw).view(-1, 1, 1)
-        gx = self._grid_x.unsqueeze(0)  # (1, nx, ny)
-        gy = self._grid_y.unsqueeze(0)  # (1, nx, ny)
+        trans_norm = torch.sqrt(dx_b * dx_b + dy_b * dy_b + dz_b * dz_b + 1e-12)
+        ds_true = trans_norm + self.yaw_ds_weight * torch.abs(dyaw_true)
 
-        x_in_prev = t_prev_x + cos_d * gx - sin_d * gy
-        y_in_prev = t_prev_y + sin_d * gx + cos_d * gy
+        # 2. Stationary freeze gate: skip rolling & preserve anchor prev_odom when ds < 2 mm
+        #    (keeping prev_odom anchored avoids losing sub-threshold slow walking while freezing stand-still)
+        moved = valid_prev & (ds_true >= self.freeze_ds_thresh)
 
-        # Map (x_in_prev, y_in_prev) to normalized grid_sample coords (u_norm along W=ny/y, v_norm along H=nx/x)
-        # Recall: y_idx=0 -> y_max, y_idx=ny-1 -> y_min
-        u_norm = 2.0 * (self.y_max - y_in_prev) / (self.y_max - self.y_min) - 1.0
-        v_norm = 2.0 * (x_in_prev - self.x_min) / (self.x_max - self.x_min) - 1.0
-        sample_grid = torch.stack((u_norm, v_norm), dim=-1)  # (N, nx, ny, 2)
+        warped_z = self.bev_z_mem
+        warped_conf = self.bev_conf
+        ds_used = torch.zeros_like(ds_true)
 
-        warped = F.grid_sample(
-            self._mem,
-            sample_grid,
-            mode="nearest",
-            padding_mode="zeros",
-            align_corners=False,
-        )
-        # Shift stored heights by change in foot-plane reference height
-        dz_ref = (self._prev_foot_z - cur_foot_z).view(-1, 1, 1, 1)
-        has_w = (warped[:, 3:4] > 1e-3).float()
-        warped[:, 0:3] = (warped[:, 0:3] + dz_ref).clamp(-self.z_clip, self.z_clip) * has_w
-        warped[:, 3:4] = warped[:, 3:4] * self.memory_decay
+        if torch.any(moved):
+            dx_use = dx_b
+            dy_use = dy_b
+            dz_use = dz_b
+            dyaw_use = dyaw_true
 
-        mask = valid_prev.view(-1, 1, 1, 1)
-        self._mem = torch.where(mask, warped, torch.zeros_like(self._mem))
+            # Superimpose realistic short-horizon leg-odometry noise during training:
+            # 1.5% proportional translation drift + +/-0.2 deg yaw jitter
+            if self.odom_trans_drift_ratio > 0.0:
+                r = self.odom_trans_drift_ratio
+                scale_x = 1.0 + (2.0 * torch.rand_like(dx_use) - 1.0) * r
+                scale_y = 1.0 + (2.0 * torch.rand_like(dy_use) - 1.0) * r
+                scale_z = 1.0 + (2.0 * torch.rand_like(dz_use) - 1.0) * r
+                # Small isotropic proportional cross-axis drift bounded within +/-0.5*r * |dp|
+                cross = (2.0 * torch.rand((self.num_envs, 3), device=self.device) - 1.0) * (0.5 * r) * trans_norm.unsqueeze(-1)
+                dx_use = dx_use * scale_x + cross[:, 0]
+                dy_use = dy_use * scale_y + cross[:, 1]
+                dz_use = dz_use * scale_z + cross[:, 2]
+            if self.odom_yaw_noise_deg > 0.0:
+                yaw_rad = math.radians(self.odom_yaw_noise_deg)
+                dyaw_use = dyaw_use + (2.0 * torch.rand_like(dyaw_use) - 1.0) * yaw_rad
+
+            ds_used = torch.sqrt(dx_use * dx_use + dy_use * dy_use + dz_use * dz_use + 1e-12) + (
+                self.yaw_ds_weight * torch.abs(dyaw_use)
+            )
+
+            # 3a. Inverse warp via grid_sample(..., mode="nearest", padding_mode="zeros"):
+            #     p_prev = (dx_b, dy_b) + R(dyaw) * p_cur
+            cos_d = torch.cos(dyaw_use).view(-1, 1, 1)
+            sin_d = torch.sin(dyaw_use).view(-1, 1, 1)
+            gx = self._grid_x.unsqueeze(0)
+            gy = self._grid_y.unsqueeze(0)
+
+            x_in_prev = dx_use.view(-1, 1, 1) + cos_d * gx - sin_d * gy
+            y_in_prev = dy_use.view(-1, 1, 1) + sin_d * gx + cos_d * gy
+
+            u_norm = 2.0 * (self.y_max - y_in_prev) / (self.y_max - self.y_min) - 1.0
+            v_norm = 2.0 * (x_in_prev - self.x_min) / (self.x_max - self.x_min) - 1.0
+            sample_grid = torch.stack((u_norm, v_norm), dim=-1)  # (N, nx, ny, 2)
+
+            stacked = torch.stack((self.bev_z_mem, self.bev_conf), dim=1)  # (N, 2, nx, ny)
+            rolled = F.grid_sample(
+                stacked,
+                sample_grid,
+                mode="nearest",
+                padding_mode="zeros",
+                align_corners=False,
+            )
+            rolled_z = rolled[:, 0]
+            rolled_conf = rolled[:, 1]
+            # Uniformly subtract dz on valid rolled cells; keep unseen/evicted cells strictly 0
+            has_rolled = rolled_conf > 1e-4
+            rolled_z = torch.where(has_rolled, (rolled_z - dz_use.view(-1, 1, 1)).clamp(-1.5, 1.5), torch.zeros_like(rolled_z))
+
+            m3 = moved.view(-1, 1, 1)
+            warped_z = torch.where(m3, rolled_z, self.bev_z_mem)
+            warped_conf = torch.where(m3, rolled_conf, self.bev_conf)
+
+        # Freshly reset envs (~valid_prev) start clean and anchor prev_odom; moved envs advance prev_odom
+        vp3 = valid_prev.view(-1, 1, 1)
+        warped_z = torch.where(vp3, warped_z, torch.zeros_like(warped_z))
+        warped_conf = torch.where(vp3, warped_conf, torch.zeros_like(warped_conf))
+
+        update_anchor = (~valid_prev) | moved
+        self.prev_odom = torch.where(update_anchor.unsqueeze(-1), cur_odom, self.prev_odom)
+        self._has_prev[:] = True
+        return warped_z, warped_conf, moved, torch.where(moved, ds_used, torch.zeros_like(ds_used))
 
     def __call__(
         self,
@@ -228,11 +356,15 @@ class gemini335_local_bev(ManagerTermBase):
         resolution: float = 0.04,
         z_clip: float = 0.80,
         foot_height_offset: float = 0.035,
-        memory_decay: float = 0.94,
-        odom_noise_std_xy: float = 0.002,
-        odom_noise_std_yaw: float = 0.003,
-        flat_range_thresh: float = 0.025,
-        flat_grad_thresh: float = 0.025,
+        freeze_ds_thresh: float = 0.002,
+        yaw_ds_weight: float = 0.3,
+        conf_decay_dist: float = 1.5,
+        fuse_diff_thresh: float = 0.03,
+        fuse_alpha_new: float = 0.7,
+        odom_trans_drift_ratio: float = 0.015,
+        odom_yaw_noise_deg: float = 0.2,
+        flat_grad_thresh: float = 0.018,
+        flat_conf_thresh: float = 0.15,
     ) -> torch.Tensor:
         sensor = env.scene.sensors[self.sensor_cfg.name]
         asset = env.scene[self.asset_cfg.name]
@@ -251,121 +383,109 @@ class gemini335_local_bev(ManagerTermBase):
             if depth.ndim == 4:
                 depth = depth.squeeze(-1)
 
-        # 2. Compute current gravity-aligned torso pose and foot-plane reference height
-        torso_pos_w = asset.data.body_pos_w.torch[:, self._torso_idx, :]  # (N, 3)
-        torso_quat_w = asset.data.body_quat_w.torch[:, self._torso_idx, :]  # (N, 4)
-        lfoot_z = asset.data.body_pos_w.torch[:, self._lfoot_idx, 2] - self.foot_height_offset
-        rfoot_z = asset.data.body_pos_w.torch[:, self._rfoot_idx, 2] - self.foot_height_offset
+        # 2. Extract pelvis gravity-aligned odometry pose (x, y, z, yaw), torso pose, and lowest foot sole z
+        body_pos_w = asset.data.body_pos_w.torch
+        body_quat_w = asset.data.body_quat_w.torch
+        pelvis_pos_w = body_pos_w[:, self._pelvis_idx, :]   # (N, 3)
+        pelvis_quat_w = body_quat_w[:, self._pelvis_idx, :]  # (N, 4)
+        torso_pos_w = body_pos_w[:, self._torso_idx, :]     # (N, 3)
+        torso_quat_w = body_quat_w[:, self._torso_idx, :]    # (N, 4)
+
+        lfoot_z = body_pos_w[:, self._lfoot_idx, 2] - self.foot_height_offset
+        rfoot_z = body_pos_w[:, self._rfoot_idx, 2] - self.foot_height_offset
         foot_ref_z = torch.minimum(lfoot_z, rfoot_z)  # (N,)
 
         ex = torch.zeros((self.num_envs, 3), device=self.device, dtype=torch.float32)
         ex[:, 0] = 1.0
-        fwd_w = math_utils.quat_apply(torso_quat_w, ex)
-        torso_yaw = torch.atan2(fwd_w[:, 1], fwd_w[:, 0])  # (N,)
+        pelvis_fwd_w = math_utils.quat_apply(pelvis_quat_w, ex)
+        pelvis_yaw = torch.atan2(pelvis_fwd_w[:, 1], pelvis_fwd_w[:, 0])  # (N,)
+        cur_odom = torch.cat((pelvis_pos_w, pelvis_yaw.unsqueeze(-1)), dim=-1)  # (N, 4)
 
-        # Warp previous short-term memory into current robot frame
-        self._warp_memory(torso_pos_w, torso_yaw, foot_ref_z)
+        # Roll spatial memory (with stationary freeze gate when ds < 2 mm)
+        warped_z, warped_conf, moved, ds = self._roll_spatial_memory(cur_odom)
 
-        # 3. Back-project valid depth pixels into gravity-aligned robot frame (origin at torso XY, z=0 at lowest foot sole)
+        # 3. Back-project valid depth pixels from torso camera -> world -> gravity-aligned pelvis frame
         d_flat = depth.reshape(self.num_envs, -1)  # (N, HW)
         valid = torch.isfinite(d_flat) & (d_flat > self.depth_min + 0.01) & (d_flat < self.depth_max - 0.02)
 
         pts_torso = d_flat.unsqueeze(-1) * self._ray_dirs_torso.unsqueeze(0) + self._cam_trans_torso  # (N, HW, 3)
-        q_yaw_inv = math_utils.quat_inv(_quat_from_yaw(torso_yaw))
-        q_rp = math_utils.quat_mul(q_yaw_inv, torso_quat_w)  # strips world yaw, retains exact roll & pitch
-        q_rp_exp = q_rp.unsqueeze(1).expand(-1, pts_torso.shape[1], -1)
-        pts_aligned = math_utils.quat_apply(q_rp_exp.reshape(-1, 4), pts_torso.reshape(-1, 3)).view_as(pts_torso)
+        n_pts = pts_torso.shape[1]
+        torso_q_exp = torso_quat_w.unsqueeze(1).expand(-1, n_pts, -1).reshape(-1, 4)
+        pts_w = math_utils.quat_apply(torso_q_exp, pts_torso.reshape(-1, 3)).view_as(pts_torso) + torso_pos_w.unsqueeze(1)
+        pts_rel_w = pts_w - pelvis_pos_w.unsqueeze(1)
+
+        q_yaw_inv = math_utils.quat_inv(_quat_from_yaw(pelvis_yaw))
+        q_yaw_inv_exp = q_yaw_inv.unsqueeze(1).expand(-1, n_pts, -1).reshape(-1, 4)
+        pts_aligned = math_utils.quat_apply(q_yaw_inv_exp, pts_rel_w.reshape(-1, 3)).view_as(pts_rel_w)
 
         px = pts_aligned[..., 0]
         py = pts_aligned[..., 1]
-        pz = (pts_aligned[..., 2] + (torso_pos_w[:, 2] - foot_ref_z).unsqueeze(-1)).clamp(-self.z_clip, self.z_clip)
+        pz = pts_aligned[..., 2].clamp(-1.5, 1.5)  # pelvis-relative gravity-aligned elevation
 
-        # 4. Rasterize onto (nx, ny) BEV grid using vectorized scatter_reduce
+        # Rasterize current frame onto (nx, ny) grid
         ix = torch.floor((px - self.x_min) / self.resolution).long()
         iy = torch.floor((self.y_max - py) / self.resolution).long()
         in_bounds = valid & (ix >= 0) & (ix < self.nx) & (iy >= 0) & (iy < self.ny)
 
         num_cells = self.nx * self.ny
-        cell_idx = (ix.clamp(0, self.nx - 1) * self.ny + iy.clamp(0, self.ny - 1))  # (N, HW)
-
+        cell_idx = ix.clamp(0, self.nx - 1) * self.ny + iy.clamp(0, self.ny - 1)
         cur_count = torch.zeros((self.num_envs, num_cells), device=self.device, dtype=torch.float32)
         cur_sum = torch.zeros((self.num_envs, num_cells), device=self.device, dtype=torch.float32)
-        cur_max = torch.full((self.num_envs, num_cells), -10.0, device=self.device, dtype=torch.float32)
-        cur_min = torch.full((self.num_envs, num_cells), 10.0, device=self.device, dtype=torch.float32)
-
         in_f = in_bounds.float()
         cur_count.scatter_add_(1, cell_idx, in_f)
         cur_sum.scatter_add_(1, cell_idx, pz * in_f)
-        cur_max.scatter_reduce_(1, cell_idx, torch.where(in_bounds, pz, torch.full_like(pz, -10.0)), reduce="amax", include_self=True)
-        cur_min.scatter_reduce_(1, cell_idx, torch.where(in_bounds, pz, torch.full_like(pz, 10.0)), reduce="amin", include_self=True)
 
         cur_count = cur_count.view(self.num_envs, self.nx, self.ny)
         cur_sum = cur_sum.view(self.num_envs, self.nx, self.ny)
-        cur_max = cur_max.view(self.num_envs, self.nx, self.ny)
-        cur_min = cur_min.view(self.num_envs, self.nx, self.ny)
-        has_cur = cur_count > 0.5
-        cur_mean = torch.where(has_cur, cur_sum / cur_count.clamp(min=1.0), torch.zeros_like(cur_sum))
+        curr_valid = cur_count > 0.5
+        curr_z = torch.where(curr_valid, cur_sum / cur_count.clamp(min=1.0), torch.zeros_like(cur_sum))
 
-        # 5. Fuse current observation with warped memory
-        mem_max = self._mem[:, 0]
-        mem_min = self._mem[:, 1]
-        mem_mean = self._mem[:, 2]
-        mem_w = self._mem[:, 3]
-        has_mem = mem_w > 0.05
-
-        fused_w = mem_w + cur_count
-        fused_mean = torch.where(
-            has_cur & has_mem,
-            (mem_mean * mem_w + cur_sum) / fused_w.clamp(min=1e-4),
-            torch.where(has_cur, cur_mean, mem_mean),
+        # 3b. Fuse current frame with rolled history:
+        #     - Visible cells: 0.7*new + 0.3*old if |new - old| < 3 cm, else immediate overwrite; conf = 1.0
+        #     - Blind-spot cells: retain warped_z; decay conf by exp(-ds / 1.5) ONLY when moved (frozen if stationary)
+        has_hist = warped_conf > 1e-4
+        close_to_hist = has_hist & (torch.abs(curr_z - warped_z) < self.fuse_diff_thresh)
+        vis_z = torch.where(
+            close_to_hist,
+            self.fuse_alpha_new * curr_z + (1.0 - self.fuse_alpha_new) * warped_z,
+            curr_z,
         )
-        fused_max = torch.where(
-            has_cur & has_mem,
-            torch.maximum(cur_max, mem_max),
-            torch.where(has_cur, cur_max, mem_max),
+
+        decay_factor = torch.where(
+            moved,
+            torch.exp(-ds / max(self.conf_decay_dist, 1e-3)),
+            torch.ones_like(ds),
+        ).view(-1, 1, 1)
+        blind_conf = warped_conf * decay_factor
+        blind_conf = torch.where(blind_conf > 1e-3, blind_conf, torch.zeros_like(blind_conf))
+        blind_z = torch.where(blind_conf > 1e-3, warped_z, torch.zeros_like(warped_z))
+
+        self.bev_z_mem = torch.where(curr_valid, vis_z, blind_z)
+        self.bev_conf = torch.where(curr_valid, torch.ones_like(warped_conf), blind_conf)
+
+        # 4. Post-process into 6 x 50 x 25 BEV (convert to foot-sole-zeroed elevation at output)
+        valid_any = self.bev_conf > 1e-3
+        pelvis_above_sole = (pelvis_pos_w[:, 2] - foot_ref_z).view(-1, 1, 1)
+        z_foot_raw = torch.where(
+            valid_any,
+            (self.bev_z_mem + pelvis_above_sole).clamp(-self.z_clip, self.z_clip),
+            torch.zeros_like(self.bev_z_mem),
         )
-        fused_min = torch.where(
-            has_cur & has_mem,
-            torch.minimum(cur_min, mem_min),
-            torch.where(has_cur, cur_min, mem_min),
-        )
-        has_any = has_cur | has_mem
-        fused_max = torch.where(has_any, fused_max, torch.zeros_like(fused_max))
-        fused_min = torch.where(has_any, fused_min, torch.zeros_like(fused_min))
-        fused_mean = torch.where(has_any, fused_mean, torch.zeros_like(fused_mean))
 
-        self._mem[:, 0] = fused_max
-        self._mem[:, 1] = fused_min
-        self._mem[:, 2] = fused_mean
-        self._mem[:, 3] = fused_w.clamp(max=12.0)
+        # Valid-aware 3x3 median filter (wipes isolated single-pixel bad points without border erosion)
+        z_med, _, _ = _valid_aware_3x3_stats(z_foot_raw, valid_any)
+        # Local 3x3 max/min on median-filtered surface -> crisp riser gradient |dz|
+        _, z_local_max, z_local_min = _valid_aware_3x3_stats(z_med, valid_any)
+        local_dz = torch.where(valid_any, (z_local_max - z_local_min).clamp(0.0, 0.5), torch.zeros_like(z_med))
 
-        self._prev_pos_w = torso_pos_w.clone()
-        self._prev_yaw = torso_yaw.clone()
-        self._prev_foot_z = foot_ref_z.clone()
-        self._has_prev[:] = True
-
-        # 6. Assemble 6-channel BEV tensor + PolygMap morphological safe-tread erosion channel
-        range_z = (fused_max - fused_min).clamp(0.0, 0.5) * has_any.float()
-        valid_density = (fused_w / 6.0).clamp(0.0, 1.0)
-
-        # Local elevation gradient (3x3 max - min on fused_mean) + 3x3 morphological erosion
-        mean_4d = fused_mean.unsqueeze(1)
-        nb_max = F.max_pool2d(mean_4d, kernel_size=3, stride=1, padding=1)
-        nb_min = -F.max_pool2d(-mean_4d, kernel_size=3, stride=1, padding=1)
-        local_grad = (nb_max - nb_min).squeeze(1)
-
-        flat_cell = (
-            (valid_density > 0.15)
-            & (range_z < self.flat_range_thresh)
-            & (local_grad < self.flat_grad_thresh)
-        ).float().unsqueeze(1)
-        # 3x3 min-pool erosion -> shrinks unsafe borders inward by 1 cell (~4 cm)
-        eroded_safe = (-F.max_pool2d(-flat_cell, kernel_size=3, stride=1, padding=1)).squeeze(1)
+        # Local flatness mask (|dz| <= 1.8 cm & conf > 0.15) -> 3x3 morphological erosion (Channel 5 safe tread)
+        flat_mask = (self.bev_conf > self.flat_conf_thresh) & (local_dz <= self.flat_grad_thresh)
+        eroded_safe = (-F.max_pool2d(-flat_mask.float().unsqueeze(1), kernel_size=3, stride=1, padding=1)).squeeze(1)
 
         # Cache forward-corridor BEV confidence for terrain_gt supervision
         corr_mask = self._fwd_corr_mask.unsqueeze(0).float()
         env._bev_valid_conf = (
-            (valid_density * corr_mask).sum(dim=(1, 2)) / corr_mask.sum().clamp(min=1.0)
+            (self.bev_conf * corr_mask).sum(dim=(1, 2)) / corr_mask.sum().clamp(min=1.0)
         ).detach()
 
-        return torch.stack((fused_max, fused_min, fused_mean, range_z, valid_density, eroded_safe), dim=1)
+        return torch.stack((z_local_max, z_local_min, z_med, local_dz, self.bev_conf, eroded_safe), dim=1)

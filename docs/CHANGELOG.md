@@ -69,3 +69,24 @@
    - 扩展 `symmetry/g1.py`（新增 `compute_symmetric_states_bev` 翻转 BEV y 轴并取反 `theta_yaw`）与 `exporter.py`（支持导出 `bev_explicit_encoder.onnx` + `parkour.onnx`）；
    - 新增 `g1_parkour_explicit_bev_env_cfg.py`（继承阶段一全部安全踏面与 CBF-RL 机制，梯高课程扩至 `0.05–0.22 m`）、注册 `G1_29DoF-Parkour-ExplicitBEV` / `-Play` 与启动脚本 `scripts/run_g1_explicit_bev_train.sh`；
    - **实测验证通过**：MJWarp 2 轮训练冒烟零报错（`terrain/cls_acc: 0.602 → 0.711`，`mae_h_cm: 16.6 → 7.49 cm`，CBF-RL 滤波正常激活），且 `ExplicitBEVHeadModel` 通过 ONNX opset-18 导出测试（`37.3 KB`, 输出 `(1, 24)`）。
+
+
+### 2026-12-26：阶段二 v2 稳定性重构 + 空间滚动局部高程图 + 实机 Leg Odometry 前处理节点
+针对阶段二 v1 长训至 `7,100` 轮暴露的运动学步停滞问题（感知头达 `cls_acc=95.6%, mae_h=0.82 cm`，但运动策略卡在 `ep_len=31.4`、`lr=1.5e-5` 触底）以及固定 `0.8 s` 时间窗在原地停顿/慢走时遗忘脚下台阶与重复插值糊棱问题，实施全面重构并完成实机 GPU 核验：
+
+1. **彻底根治阶段二 PPO 自适应学习率坍缩（`encoder_model.py`, `ppo_amp.py`, `g1_parkour_agent_cfg.py`）**：
+   - 将 `ExplicitBEVHeadModel` 的 `BatchNorm2d` 替换为 **`GroupNorm(8, out_ch)`** 并在 `trunk` / `residual_head` 加 **`LayerNorm`**，消除 rollout (`B=2048`)、对称增广 PPO (`B=24576`) 与 ONNX 部署 (`B=1`) 间的批统计漂移（`max_diff = 2.03e-6`，opset-18 ONNX 导出 `65 KB`）；残差头扩至 `48` 维（总输出 `56` 维）；
+   - 将 `PPOAMP._update_terrain_aux()` 从 `super().update()` 之前移至**之后**执行，并增加自适应学习率耦合（`eff_aux_lr = min(1.5e-4, max(3*ppo_lr, 3e-5))`, `alpha=0.5`, `num_epochs=1`, `max_grad_norm=0.5`），将 PPO epoch-0 伪 KL 尖峰从 `4.15e-3` 降至精确 **`0.000000`**。
+2. **从头训练安全课程化与 CBF 地形等级门控（`g1_parkour_explicit_bev_env_cfg.py`, `parkour_env.py`）**：
+   - 7 项安全惩罚在 `iter 0` 全部对齐 Baseline 温和起步（`feet_at_plane=-0.08`, `feet_tread_safe_margin=-0.05`, `swing_toe_riser_cbf=0.0`, `volume_points=-1.0`, `feet_stumble=-1.0`），通过 `G1ExplicitBEVCurriculumCfg` 在 `tracking_exp_vel_xy > 0.75` 后平滑拉升至完整 SafeStair 强度；
+   - 新增 `Stage2SafeStairCbfCfg(min_terrain_level=1)`，仅当单个环境晋级至楼梯（`terrain_levels >= 1`）时启用摆动腿 6-DoF CBF 滤波。
+3. **固定 `0.8 s` 时间窗 → 3 缓存空间滚动局部高程图 + 实机 Leg Odometry 节点（`bev_exteroception.py`, `scripts/deploy_g1_bev_rolling_preprocess.py`）**：
+   - 仅维护 `bev_z_mem`、`bev_conf`、`prev_odom` 3 个轻量缓存（`50×25 @ 4 cm`）；仿真训练注入 `1.5%` 比例平移漂移 + `±0.2°` 航向噪声；
+   - 增加 `ds < 2 mm` 静止冻结门控（站立 `3.0 s` 盲区 `bev_conf = 1.0000`、`14.00 cm` 陡崖零模糊）；运动时以 `grid_sample(..., mode="nearest", padding_mode="zeros")` 搬移并自动淘汰 `x < -0.30 m` 越界格，盲区按 `exp(-ds / 1.5)` 随距离衰减（走 `0.75 m` 仍保留 `~0.61`），可见格按 `< 3 cm`（`0.7/0.3` 融合）/`≥ 3 cm`（立刻覆写防重影）更新；
+   - 后端引入有效掩码 `3×3` 中值去噪 + `|Δz| ≤ 1.8 cm` 平坦掩码 + `3×3` 形态学腐蚀；
+   - 新增零 IsaacLab 依赖的实机前处理节点 `scripts/deploy_g1_bev_rolling_preprocess.py`，内置与 `g1_29dof.xml` 误差 `< 4e-16 m` 的双腿/腰部精确 FK 与 IMU yaw + 最大支撑力脚锚点 Leg Odometry，CPU 单步仅 `2.50 ms`。
+4. **脚踝中心防后翻红线标注（`g1_parkour_safe_env_cfg.py`, `docs/G1_Gemini335_安全上楼梯两阶段改造方案.md`）**：
+   - 明确标准 `28–30 cm` 楼梯（`core_x_bounds=(-0.055, +0.065), min_flat_ratio=0.85`）与户外 `22–24 cm` 窄梯可选预设（`(-0.02, +0.08), 0.78`）的生物力学依据。
+5. **实机长训核验**：
+   - 阶段一（SafeStair）圆满完成全部 6,000 轮续训（`model_16499.pt`）；
+   - 阶段二 v2 已启动正式 20,000 轮训练，前 70 轮 `Loss/learning_rate` 稳居 `2.56e-4`（对齐 Baseline，彻底解决 v1 在 `iter 20` 跌至 `1e-5` 的问题），`feet_stumble` 下降 6.5×，`terrain/cls_acc` 70 轮即达 `87.3%`。

@@ -25,30 +25,31 @@ class RslRlExplicitBEVEncoderMoEModelCfg(RslRlEncoderMoEModelCfg):
         "hidden_sizes": [128],
         "num_classes": 3,
         "num_reg_params": 4,
-        "residual_dim": 16,
+        "residual_dim": 48,
         "nonlinearity": "elu",
-        "use_batchnorm": True,
+        "norm_type": "group",
+        "num_groups": 8,
     }
 
 
 @configclass
 class RslRlTerrainAuxCfg:
-    """Explicit stair geometry supervised auxiliary loss (arXiv:2605.09944 Eq. 8-9)."""
+    """Post-PPO explicit stair geometry supervised auxiliary loss (arXiv:2605.09944 Eq. 8-9)."""
 
     enabled: bool = True
     bev_obs_group: str = "bev"
     gt_obs_group: str = "terrain_gt"
-    alpha: float = 1.0
+    alpha: float = 0.5
     lambda_cls: float = 0.6
     lambda_h: float = 1.0
     lambda_d: float = 1.0
     lambda_riser: float = 1.0
     lambda_yaw: float = 0.5
     lambda_conf: float = 0.5
-    learning_rate: float = 3.0e-4
+    learning_rate: float = 1.5e-4
     weight_decay: float = 1.0e-5
-    max_grad_norm: float = 1.0
-    num_epochs: int = 2
+    max_grad_norm: float = 0.5
+    num_epochs: int = 1
 
 
 @configclass

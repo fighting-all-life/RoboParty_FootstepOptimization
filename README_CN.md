@@ -4,7 +4,7 @@
 
 基于 [Roboparty/roboparty_train](https://github.com/Roboparty/roboparty_train)（Isaac Lab 3.0.0 + MJWarp/Newton 1.6.1 + RSL-RL 5.5.1）构建的 **Unitree G1 (29-DoF) + Orbbec Gemini 335 安全爬楼梯与落脚优化仓库**。
 
-> 当前所在分支：**`stage1-safestair`**
+> 当前所在分支：**`stage2-explicit-bev`**
 
 ---
 

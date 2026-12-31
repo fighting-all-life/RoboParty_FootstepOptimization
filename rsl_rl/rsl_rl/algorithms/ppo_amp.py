@@ -2,13 +2,17 @@
 # Copyright (c) 2025-2026, The RoboLab Project Developers.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Adversarial motion priors built on the RSL-RL 5.x PPO algorithm."""
+"""Adversarial motion priors + Stage-2 v3 decoupled explicit stair geometry supervision on RSL-RL 5.x PPO."""
 
 from __future__ import annotations
 
 import copy
+import math
+from itertools import chain
+
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from rsl_rl.algorithms.ppo import PPO
 from rsl_rl.models import MLPModel
@@ -19,7 +23,7 @@ from rsl_rl.utils import resolve_optimizer
 
 
 class PPOAMP(PPO):
-    """PPO with an independently optimized motion discriminator."""
+    """PPO with an independently optimized motion discriminator and optional decoupled terrain supervision."""
 
     def __init__(
         self,
@@ -27,6 +31,7 @@ class PPOAMP(PPO):
         critic: MLPModel,
         storage: RolloutStorage,
         amp_cfg: dict | None = None,
+        terrain_aux_cfg: dict | None = None,
         **kwargs,
     ) -> None:
         super().__init__(actor, critic, storage, **kwargs)
@@ -66,6 +71,33 @@ class PPOAMP(PPO):
         self._last_obs = None
         self._reward_statistics = []
 
+        # Stage-2 v3 decoupled explicit stair geometry supervision:
+        #   - terrain_aux_optimizer owns ONLY encoder.explicit_parameters()
+        #   - PPO self.optimizer owns loco_branch + MoE actor + critic (strictly disjoint -> zero Adam conflict!)
+        self.terrain_aux_cfg = terrain_aux_cfg if (terrain_aux_cfg and terrain_aux_cfg.get("enabled", True)) else None
+        self.terrain_aux_optimizer = None
+        self._terrain_aux_params: list[nn.Parameter] = []
+        if self.terrain_aux_cfg is not None:
+            bev_group = self.terrain_aux_cfg.get("bev_obs_group", "bev")
+            if not hasattr(self._raw_actor, "cnns") or bev_group not in self._raw_actor.cnns:
+                raise ValueError(f"terrain_aux_cfg requires actor.cnns['{bev_group}'].")
+            enc = self._raw_actor.cnns[bev_group]
+            if hasattr(enc, "explicit_parameters"):
+                self._terrain_aux_params = list(enc.explicit_parameters())
+                # Exclude explicit_branch params from PPO optimizer for 100% disjoint optimization
+                exp_ids = {id(p) for p in self._terrain_aux_params}
+                ppo_params = [p for p in chain(self.actor.parameters(), self.critic.parameters()) if id(p) not in exp_ids]
+                opt_name = kwargs.get("optimizer", "adam")
+                self.optimizer = resolve_optimizer(opt_name)(ppo_params, lr=self.learning_rate)
+            else:
+                self._terrain_aux_params = list(enc.parameters())
+            self._terrain_aux_base_lr = float(self.terrain_aux_cfg.get("learning_rate", 3.0e-4))
+            self.terrain_aux_optimizer = resolve_optimizer("adam")(
+                self._terrain_aux_params,
+                lr=self._terrain_aux_base_lr,
+                weight_decay=float(self.terrain_aux_cfg.get("weight_decay", 1.0e-5)),
+            )
+
     @staticmethod
     def construct_algorithm(obs, env, cfg: dict, device: str) -> PPOAMP:
         cfg["algorithm"] = resolve_amp_config(cfg["algorithm"], obs, cfg["obs_groups"], env)
@@ -92,7 +124,6 @@ class PPOAMP(PPO):
         self._reward_statistics.append(
             torch.stack((rewards.mean(), self.style_rewards.mean(), self.rewards_lerp.mean())).detach()
         )
-        # The standard runner logs task reward; AMP metrics describe the reward used by PPO.
         log_key = "episode" if "episode" in extras else "log"
         extras[log_key] = dict(extras.get(log_key, {}))
         extras[log_key].update(
@@ -105,10 +136,17 @@ class PPOAMP(PPO):
         super().process_env_step(obs, self.rewards_lerp, dones, extras)
 
     def update(self) -> dict[str, float]:
-        # Discriminator gradients do not depend on PPO gradients. Keeping its update separate
-        # preserves the shared PPO/symmetry/RND implementation and the same rollout rewards.
+        terrain_snap = None
+        if self.terrain_aux_cfg is not None:
+            bev_group = self.terrain_aux_cfg.get("bev_obs_group", "bev")
+            gt_group = self.terrain_aux_cfg.get("gt_obs_group", "terrain_gt")
+            obs_all = self.storage.observations.flatten(0, 1)
+            terrain_snap = (obs_all[bev_group].detach().clone(), obs_all[gt_group].detach().clone())
+
         metrics = super().update()
         metrics.update(self._update_discriminator())
+        if terrain_snap is not None:
+            metrics.update(self._update_terrain_aux(*terrain_snap))
         if self._reward_statistics:
             means = torch.stack(self._reward_statistics).mean(0).tolist()
             metrics.update(dict(zip(("amp/task_reward", "amp/style_reward", "amp/mixed_reward"), means)))
@@ -118,6 +156,87 @@ class PPOAMP(PPO):
                 stats = self._raw_actor.mlp.gate_stats(self._raw_actor.get_latent(self._last_obs))
             metrics.update({f"moe/actor/{key}": value for key, value in stats.items()})
         return metrics
+
+    def _update_terrain_aux(self, bev_all: torch.Tensor, gt_all: torch.Tensor) -> dict[str, float]:
+        """Post-PPO supervised update of the decoupled explicit stair geometry branch."""
+        cfg = self.terrain_aux_cfg
+        bev_group = cfg.get("bev_obs_group", "bev")
+        encoder = self._raw_actor.cnns[bev_group]
+
+        alpha = float(cfg.get("alpha", 1.0))
+        lam_cls = float(cfg.get("lambda_cls", 0.6))
+        lam_h = float(cfg.get("lambda_h", 1.0))
+        lam_d = float(cfg.get("lambda_d", 1.0))
+        lam_riser = float(cfg.get("lambda_riser", 1.0))
+        lam_yaw = float(cfg.get("lambda_yaw", 0.5))
+        lam_conf = float(cfg.get("lambda_conf", 0.5))
+        max_grad_norm = float(cfg.get("max_grad_norm", 1.0))
+        num_epochs = int(cfg.get("num_epochs", 1))
+
+        n_total = bev_all.shape[0]
+        batch_size = max(1, n_total // max(self.num_mini_batches, 1))
+
+        totals = torch.zeros(6, device=self.device)
+        updates = 0
+        for _ in range(num_epochs):
+            perm = torch.randperm(n_total, device=self.device)
+            for start in range(0, n_total, batch_size):
+                idx = perm[start : start + batch_size]
+                bev_b = bev_all[idx]
+                gt_b = gt_all[idx]
+
+                cls_logits, reg_pred, conf_pred = encoder.predict_explicit_raw(bev_b)
+                cls_gt = gt_b[:, 0].round().long().clamp(0, 2)
+                h_gt = gt_b[:, 1]
+                d_gt = gt_b[:, 2]
+                yaw_gt = gt_b[:, 3]
+                riser_gt = gt_b[:, 4]
+                conf_gt = gt_b[:, 5]
+
+                loss_cls = F.cross_entropy(cls_logits, cls_gt)
+                loss_h = F.smooth_l1_loss(reg_pred[:, 0], h_gt, beta=0.02)
+                loss_d = F.smooth_l1_loss(reg_pred[:, 1], d_gt, beta=0.05)
+                loss_yaw = F.smooth_l1_loss(reg_pred[:, 2], yaw_gt, beta=0.10)
+                loss_riser = F.smooth_l1_loss(reg_pred[:, 3], riser_gt, beta=0.05)
+                loss_conf = F.smooth_l1_loss(conf_pred.squeeze(-1), conf_gt, beta=0.05)
+
+                loss = alpha * (
+                    lam_cls * loss_cls
+                    + lam_h * loss_h
+                    + lam_d * loss_d
+                    + lam_yaw * loss_yaw
+                    + lam_riser * loss_riser
+                    + lam_conf * loss_conf
+                )
+
+                self.terrain_aux_optimizer.zero_grad()
+                loss.backward()
+                if self.is_multi_gpu:
+                    for p in self._terrain_aux_params:
+                        if p.grad is not None:
+                            torch.distributed.all_reduce(p.grad, op=torch.distributed.ReduceOp.SUM)
+                            p.grad.div_(self.gpu_world_size)
+                nn.utils.clip_grad_norm_(self._terrain_aux_params, max_grad_norm)
+                self.terrain_aux_optimizer.step()
+
+                with torch.no_grad():
+                    cls_acc = (cls_logits.argmax(dim=-1) == cls_gt).float().mean()
+                    mae_h_cm = torch.abs(reg_pred[:, 0] - h_gt).mean() * 100.0
+                    mae_d_cm = torch.abs(reg_pred[:, 1] - d_gt).mean() * 100.0
+                    mae_riser_cm = torch.abs(reg_pred[:, 3] - riser_gt).mean() * 100.0
+                    mae_yaw_deg = torch.abs(reg_pred[:, 2] - yaw_gt).mean() * (180.0 / math.pi)
+                    totals += torch.stack((loss.detach(), cls_acc, mae_h_cm, mae_d_cm, mae_riser_cm, mae_yaw_deg))
+                updates += 1
+
+        names = (
+            "terrain/loss",
+            "terrain/cls_acc",
+            "terrain/mae_h_cm",
+            "terrain/mae_d_cm",
+            "terrain/mae_riser_cm",
+            "terrain/mae_yaw_deg",
+        )
+        return dict(zip(names, (totals / max(updates, 1)).tolist()))
 
     def _update_discriminator(self) -> dict[str, float]:
         generators = [
@@ -171,18 +290,54 @@ class PPOAMP(PPO):
         self.amp_discriminator.eval()
 
     def save(self) -> dict:
-        return dict(
+        state = dict(
             super().save(),
             amp_discriminator_state_dict=self.amp_discriminator.state_dict(),
             amp_discriminator_optimizer_state_dict=self.disc_optimizer.state_dict(),
         )
+        if self.terrain_aux_optimizer is not None:
+            state["terrain_aux_optimizer_state_dict"] = self.terrain_aux_optimizer.state_dict()
+        return state
 
     def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
+        # Seamless cross-modal warm-start: loading a Baseline depth checkpoint (cnns.depth.*) into Stage-2 v3
+        # transfers obs_normalizer + all 4 MoE experts + distribution + critic + AMP discriminator (100% shape match!),
+        # keeping only cnns.bev.* freshly initialized so full-stride walking & stair climbing are inherited from iter 0!
+        actor_sd = loaded_dict.get("actor_state_dict", {})
+        is_cross_modal_warmstart = (
+            self.terrain_aux_cfg is not None
+            and any(k.startswith("cnns.depth.") for k in actor_sd)
+            and hasattr(self._raw_actor, "cnns")
+            and "bev" in self._raw_actor.cnns
+        )
+        if is_cross_modal_warmstart:
+            target_sd = self._raw_actor.state_dict()
+            matched = {
+                k: v for k, v in actor_sd.items()
+                if k in target_sd and tuple(target_sd[k].shape) == tuple(v.shape)
+            }
+            self._raw_actor.load_state_dict(matched, strict=False)
+            # Gently revive overly-tight exploration stds (floor 0.45) so BEV visual pathway adapts smoothly.
+            # Keep critic & AMP discriminator FRESH (loading a saturated 21.5k-iter discriminator suppresses
+            # early style_reward to ~0.001 and slows initial takeoff).
+            if hasattr(self._raw_actor, "distribution") and hasattr(self._raw_actor.distribution, "log_std_param"):
+                with torch.no_grad():
+                    self._raw_actor.distribution.log_std_param.clamp_(min=math.log(0.45))
+            print(
+                f"[INFO][Stage2-v3.1 WarmStart] Transferred {len(matched)}/{len(target_sd)} actor tensors "
+                f"(obs_normalizer + MoE experts + distribution, std>=0.45) from depth baseline; "
+                f"BEV encoder, critic & AMP discriminator initialized fresh (starting from iteration 0)."
+            )
+            return False
+
         load_iteration = super().load(loaded_dict, load_cfg, strict)
         if load_cfg is None or load_cfg.get("amp", False):
             self.amp_discriminator.load_state_dict(loaded_dict["amp_discriminator_state_dict"], strict=strict)
             if load_cfg is None or load_cfg.get("optimizer", False):
                 self.disc_optimizer.load_state_dict(loaded_dict["amp_discriminator_optimizer_state_dict"])
+        if self.terrain_aux_optimizer is not None and "terrain_aux_optimizer_state_dict" in loaded_dict:
+            if load_cfg is None or load_cfg.get("optimizer", False):
+                self.terrain_aux_optimizer.load_state_dict(loaded_dict["terrain_aux_optimizer_state_dict"])
         return load_iteration
 
     def broadcast_parameters(self) -> None:

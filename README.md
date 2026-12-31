@@ -4,7 +4,7 @@
 
 **Unitree G1 (29-DoF) + Orbbec Gemini 335 Safe Stair-Climbing & Footstep Optimization** built on [Roboparty/roboparty_train](https://github.com/Roboparty/roboparty_train) (Isaac Lab 3.0.0 + MJWarp/Newton 1.6.1 + RSL-RL 5.5.1).
 
-> Current branch: **`stage1-safestair`**
+> Current branch: **`stage2-explicit-bev`**
 
 ---
 

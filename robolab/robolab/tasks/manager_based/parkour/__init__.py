@@ -81,3 +81,23 @@ gym.register(
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.g1_parkour_agent_cfg:G1ParkourSafeAmpRunnerCfg",
     },
 )
+
+gym.register(
+    id="G1_29DoF-Parkour-ExplicitBEV",
+    entry_point="robolab.tasks.manager_based.parkour.parkour_env:ParkourEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.g1_parkour_explicit_bev_env_cfg:G1ParkourExplicitBEVEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.g1_parkour_agent_cfg:G1ParkourExplicitBEVAmpRunnerCfg",
+    },
+)
+
+gym.register(
+    id="G1_29DoF-Parkour-ExplicitBEV-Play",
+    entry_point="robolab.tasks.manager_based.parkour.parkour_env:ParkourEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.g1_parkour_explicit_bev_env_cfg:G1ParkourExplicitBEVEnvCfg_PLAY",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.g1_parkour_agent_cfg:G1ParkourExplicitBEVAmpRunnerCfg",
+    },
+)

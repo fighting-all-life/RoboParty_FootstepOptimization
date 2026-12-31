@@ -12,7 +12,7 @@ from robolab.tasks.manager_based.parkour.mdp.symmetry import g1
 class G1ParkourAmpRunnerCfg(RP1ParkourAmpRunnerCfg):
     experiment_name = "g1_29dof_parkour_gemini335"
     wandb_project = "g1_29dof_parkour_gemini335"
-    # 与 g1_parkour_env_cfg.py 中 DEPTH_HISTORY_SKIP_FRAMES=10, NUM_OUTPUT_FRAMES=8 严格对齐
+    # Aligned with g1_parkour_env_cfg.py DEPTH_HISTORY_SKIP_FRAMES=10, NUM_OUTPUT_FRAMES=8
     depth_history_offsets = (70, 60, 50, 40, 30, 20, 10, 0)
 
     def __post_init__(self):
@@ -23,3 +23,16 @@ class G1ParkourAmpRunnerCfg(RP1ParkourAmpRunnerCfg):
             mirror_loss_coeff=0.2,
             data_augmentation_func=g1.compute_symmetric_states,
         )
+
+
+@configclass
+class G1ParkourSafeAmpRunnerCfg(G1ParkourAmpRunnerCfg):
+    experiment_name = "g1_29dof_parkour_gemini335_safestair"
+    wandb_project = "g1_29dof_parkour_gemini335_safestair"
+
+    def __post_init__(self):
+        super().__post_init__()
+        # Soften AMP discriminator & boost style scale so clean upright human gait guides flat + stair walking
+        self.algorithm.amp_cfg.disc_learning_rate = 2.5e-5
+        self.algorithm.amp_cfg.grad_penalty_scale = 10.0
+        self.algorithm.amp_cfg.amp_discriminator.style_reward_scale = 2.5

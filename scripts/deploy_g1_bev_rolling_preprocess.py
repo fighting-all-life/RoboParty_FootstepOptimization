@@ -206,6 +206,11 @@ class RollingBEVConfig:
     flat_conf_thresh: float = 0.15
     contact_force_thresh: float = 20.0  # N minimum stance force for leg odometry anchor
     anchor_hysteresis: float = 15.0     # N hysteresis before switching stance anchor foot
+    max_terrain_z: float = 0.55         # Reject raised arms/chest/high knees (>55 cm above sole)
+    self_mask_x_max: float = 0.25       # Self-body box x < 0.25 m
+    self_mask_y_half: float = 0.28      # Self-body box |y| < 0.28 m
+    self_mask_z_min: float = 0.22       # Self-body box z > 0.22 m
+    foot_seed_conf: float = 0.65        # Proprioceptive stance-sole prior confidence on reset
     device: str = "cpu"
 
 
@@ -227,6 +232,7 @@ class G1RollingBEVPreprocessor:
         xs = self.cfg.x_min + (torch.arange(self.nx, device=self.device, dtype=torch.float32) + 0.5) * self.cfg.resolution
         ys = self.cfg.y_max - (torch.arange(self.ny, device=self.device, dtype=torch.float32) + 0.5) * self.cfg.resolution
         self._grid_x, self._grid_y = torch.meshgrid(xs, ys, indexing="ij")
+        self._foot_seed_mask = (self._grid_x >= -0.15) & (self._grid_x <= 0.25) & (torch.abs(self._grid_y) <= 0.25)
 
         # Ray cache keyed by (img_h, img_w) so any downsampled resolution works seamlessly
         self._ray_cache: dict[tuple[int, int], torch.Tensor] = {}
@@ -375,6 +381,10 @@ class G1RollingBEVPreprocessor:
             self._initialized = True
             warped_z = torch.zeros_like(self.bev_z_mem)
             warped_conf = torch.zeros_like(self.bev_conf)
+            if self.cfg.foot_seed_conf > 0.0:
+                sm = self._foot_seed_mask.unsqueeze(0)
+                warped_z = torch.where(sm, torch.full_like(warped_z, -float(pelvis_above_sole)), warped_z)
+                warped_conf = torch.where(sm, torch.full_like(warped_conf, self.cfg.foot_seed_conf), warped_conf)
         else:
             dp_w = cur_odom[0, :3] - self.prev_odom[0, :3]
             prev_yaw = float(self.prev_odom[0, 3].item())
@@ -427,7 +437,11 @@ class G1RollingBEVPreprocessor:
         px, py, pz = pts_aligned[:, 0], pts_aligned[:, 1], pts_aligned[:, 2].clamp(-1.5, 1.5)
         ix = torch.floor((px - self.cfg.x_min) / self.cfg.resolution).long()
         iy = torch.floor((self.cfg.y_max - py) / self.cfg.resolution).long()
-        in_bounds = valid & (ix >= 0) & (ix < self.nx) & (iy >= 0) & (iy < self.ny)
+        z_foot_pt = pz + float(pelvis_above_sole)
+        near_knee_self = (px < self.cfg.self_mask_x_max) & (torch.abs(py) < self.cfg.self_mask_y_half) & (z_foot_pt > self.cfg.self_mask_z_min)
+        near_arm_self = (px < 0.45) & (torch.abs(py) < 0.35) & (z_foot_pt > self.cfg.max_terrain_z)
+        not_self = (~near_knee_self) & (~near_arm_self) & (z_foot_pt <= self.cfg.z_clip)
+        in_bounds = valid & not_self & (ix >= 0) & (ix < self.nx) & (iy >= 0) & (iy < self.ny)
 
         num_cells = self.nx * self.ny
         cell_idx = ix.clamp(0, self.nx - 1) * self.ny + iy.clamp(0, self.ny - 1)

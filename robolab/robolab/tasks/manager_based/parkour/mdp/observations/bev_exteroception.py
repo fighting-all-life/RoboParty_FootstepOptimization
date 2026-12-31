@@ -148,6 +148,12 @@ class gemini335_local_bev(ManagerTermBase):
         self.odom_yaw_noise_deg: float = float(params.get("odom_yaw_noise_deg", 0.2))            # +/-0.2 deg
         self.flat_grad_thresh: float = float(params.get("flat_grad_thresh", 0.018))  # |dz| <= 1.8 cm
         self.flat_conf_thresh: float = float(params.get("flat_conf_thresh", 0.15))
+        # Self-body occlusion rejection & proprioceptive under-foot reset seeding (100% Sim2Real consistent)
+        self.max_terrain_z: float = float(params.get("max_terrain_z", 0.55))
+        self.self_mask_x_max: float = float(params.get("self_mask_x_max", 0.25))
+        self.self_mask_y_half: float = float(params.get("self_mask_y_half", 0.28))
+        self.self_mask_z_min: float = float(params.get("self_mask_z_min", 0.22))
+        self.foot_seed_conf: float = float(params.get("foot_seed_conf", 0.65))
 
         sensor = env.scene.sensors[self.sensor_cfg.name]
         pat = sensor.cfg.pattern_cfg
@@ -204,6 +210,10 @@ class gemini335_local_bev(ManagerTermBase):
         # Forward corridor mask for ground-truth BEV validity confidence (x in [0.0, 1.2] m, |y| <= 0.30 m)
         self._fwd_corr_mask = (
             (self._grid_x >= 0.0) & (self._grid_x <= 1.2) & (torch.abs(self._grid_y) <= 0.30)
+        )
+        # Proprioceptive under-foot support patch seeded on reset (eliminates 0.67 m near-field black hole)
+        self._foot_seed_mask = (
+            (self._grid_x >= -0.15) & (self._grid_x <= 0.25) & (torch.abs(self._grid_y) <= 0.25)
         )
 
         self.reset()
@@ -365,6 +375,11 @@ class gemini335_local_bev(ManagerTermBase):
         odom_yaw_noise_deg: float = 0.2,
         flat_grad_thresh: float = 0.018,
         flat_conf_thresh: float = 0.15,
+        max_terrain_z: float = 0.55,
+        self_mask_x_max: float = 0.25,
+        self_mask_y_half: float = 0.28,
+        self_mask_z_min: float = 0.22,
+        foot_seed_conf: float = 0.65,
     ) -> torch.Tensor:
         sensor = env.scene.sensors[self.sensor_cfg.name]
         asset = env.scene[self.asset_cfg.name]
@@ -401,8 +416,18 @@ class gemini335_local_bev(ManagerTermBase):
         pelvis_yaw = torch.atan2(pelvis_fwd_w[:, 1], pelvis_fwd_w[:, 0])  # (N,)
         cur_odom = torch.cat((pelvis_pos_w, pelvis_yaw.unsqueeze(-1)), dim=-1)  # (N, 4)
 
+        # Track freshly reset envs BEFORE _roll_spatial_memory sets _has_prev=True
+        just_reset = ~self._has_prev
+        pelvis_above_sole = (pelvis_pos_w[:, 2] - foot_ref_z).view(-1, 1, 1)
+
         # Roll spatial memory (with stationary freeze gate when ds < 2 mm)
         warped_z, warped_conf, moved, ds = self._roll_spatial_memory(cur_odom)
+
+        # Proprioceptive foot-sole seeding on reset (solid stance floor under feet from frame 0!)
+        if self.foot_seed_conf > 0.0 and torch.any(just_reset):
+            seed_m = just_reset.view(-1, 1, 1) & self._foot_seed_mask.unsqueeze(0)
+            warped_z = torch.where(seed_m, (-pelvis_above_sole).expand_as(warped_z), warped_z)
+            warped_conf = torch.where(seed_m, torch.full_like(warped_conf, self.foot_seed_conf), warped_conf)
 
         # 3. Back-project valid depth pixels from torso camera -> world -> gravity-aligned pelvis frame
         d_flat = depth.reshape(self.num_envs, -1)  # (N, HW)
@@ -425,7 +450,12 @@ class gemini335_local_bev(ManagerTermBase):
         # Rasterize current frame onto (nx, ny) grid
         ix = torch.floor((px - self.x_min) / self.resolution).long()
         iy = torch.floor((self.y_max - py) / self.resolution).long()
-        in_bounds = valid & (ix >= 0) & (ix < self.nx) & (iy >= 0) & (iy < self.ny)
+        # Self-body exclusion (rejects raised knees/shins/arms near torso so lifting legs never writes phantom walls)
+        z_foot_pt = pz + (pelvis_pos_w[:, 2] - foot_ref_z).unsqueeze(-1)
+        near_knee_self = (px < self.self_mask_x_max) & (torch.abs(py) < self.self_mask_y_half) & (z_foot_pt > self.self_mask_z_min)
+        near_arm_self = (px < 0.45) & (torch.abs(py) < 0.35) & (z_foot_pt > self.max_terrain_z)
+        not_self = (~near_knee_self) & (~near_arm_self) & (z_foot_pt <= self.z_clip)
+        in_bounds = valid & not_self & (ix >= 0) & (ix < self.nx) & (iy >= 0) & (iy < self.ny)
 
         num_cells = self.nx * self.ny
         cell_idx = ix.clamp(0, self.nx - 1) * self.ny + iy.clamp(0, self.ny - 1)
@@ -465,7 +495,6 @@ class gemini335_local_bev(ManagerTermBase):
 
         # 4. Post-process into 6 x 50 x 25 BEV (convert to foot-sole-zeroed elevation at output)
         valid_any = self.bev_conf > 1e-3
-        pelvis_above_sole = (pelvis_pos_w[:, 2] - foot_ref_z).view(-1, 1, 1)
         z_foot_raw = torch.where(
             valid_any,
             (self.bev_z_mem + pelvis_above_sole).clamp(-self.z_clip, self.z_clip),

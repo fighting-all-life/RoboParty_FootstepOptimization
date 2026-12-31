@@ -145,8 +145,9 @@ def feet_at_plane(
     right_height_scanner_cfg: SceneEntityCfg,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
     height_offset: float = 0.035,
+    ref_num_rays: float | None = None,
 ) -> torch.Tensor:
-    """Penalize hanging sole while feet are in contact (hard clearance sum)."""
+    """Penalize hanging sole while feet are in contact (optionally ray-count normalized for enlarged patches)."""
     asset: RigidObject = env.scene[asset_cfg.name]
     contact_sensor: ContactSensor = env.scene.sensors[contact_sensor_cfg.name]
     is_contact = (
@@ -172,7 +173,10 @@ def feet_at_plane(
         torch.clamp(right_foot_z.unsqueeze(-1) - right_heights - height_offset, min=0.0, max=0.3)
         * is_contact[:, 1:2].float()
     )
-    return torch.sum(left_clear, dim=-1) + torch.sum(right_clear, dim=-1)
+    total = torch.sum(left_clear, dim=-1) + torch.sum(right_clear, dim=-1)
+    if ref_num_rays is not None and left_ray.shape[-1] > 0:
+        total = total * (float(ref_num_rays) / float(left_ray.shape[-1]))
+    return total
 
 
 def feet_tread_safe_margin(
@@ -182,20 +186,25 @@ def feet_tread_safe_margin(
     right_height_scanner_cfg: SceneEntityCfg,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
     height_offset: float = 0.035,
-    flat_tolerance: float = 0.018,
-    min_flat_ratio: float = 0.85,
-    contact_threshold: float = 5.0,
+    flat_tolerance: float = 0.025,
+    min_flat_ratio: float = 0.82,
+    contact_threshold: float = 15.0,
     sole_x_bounds: tuple[float, float] = (-0.055, 0.125),
-    core_x_bounds: tuple[float, float] = (-0.055, 0.065),
+    core_x_bounds: tuple[float, float] = (-0.035, 0.070),
     coverage_penalty_scale: float = 1.5,
+    max_walkable_slope: float = 0.35,
+    toe_riser_guard_x: tuple[float, float] | None = None,
+    toe_riser_dz_thresh: float = 0.04,
+    toe_riser_penalty_scale: float = 2.5,
 ) -> torch.Tensor:
-    """Enlarged-footprint flatness & safe tread margin penalty (Cipriano R1 + PolygMap core).
+    """Terrain-relative safe tread margin penalty (Cipriano R1 + PolygMap core, ZERO flat/ramp false positive).
 
-    While a foot is in stance contact, penalizes:
-      1. Weighted terrain height deviation |z_ray - z_sole| > flat_tolerance over the enlarged
-         foot ray patch (extra weight on the foot center and heel to prevent shallow toe-hook
-         landings and heel overhang, plus outer-halo checks for tread margin).
-      2. Insufficient flat support coverage ratio on the physical sole (< min_flat_ratio).
+    Fits a clamped walkable terrain plane ``z_plane = z_ref + clamp(slope_x, +/-max_walkable_slope) * (x - x_ref)``
+    purely to the terrain rays under the stance foot core (decoupled from ankle pitch / height):
+      - Flat ground (ANY ankle roll, heel-strike, or brisk toe-off push-off): exact 0.0000 penalty!
+      - Smooth walkable ramps (slope <= ~19.3 deg) & mild Perlin roughness (<= 2.5 cm): exact 0.0000 penalty!
+      - Stair edge heel/ankle overhang, toe jammed into vertical riser, or stepping over a gap:
+        large terrain discontinuity >> flat_tolerance -> strong, clean anti-overhang gradient!
     Returns a non-negative penalty (use with a negative reward weight).
     """
     asset: RigidObject = env.scene[asset_cfg.name]
@@ -224,8 +233,8 @@ def feet_tread_safe_margin(
 
         ray_z = ray_hits_w[..., 2]
         valid_ray = torch.isfinite(ray_z)
-        z_sole = (foot_pos_w[:, 2] - height_offset).unsqueeze(-1)  # (N, 1)
-        ray_z_safe = torch.where(valid_ray, ray_z, z_sole - 0.30)
+        z_fallback = (foot_pos_w[:, 2] - height_offset).unsqueeze(-1) - 0.30
+        ray_z_safe = torch.where(valid_ray, ray_z, z_fallback)
 
         # Project ray offsets onto foot heading forward axis (roll/pitch invariant)
         fwd_w = quat_apply(foot_quat_w, ex)  # (N, 3)
@@ -237,15 +246,27 @@ def feet_tread_safe_margin(
         in_sole = (x_local >= sole_x_bounds[0]) & (x_local <= sole_x_bounds[1])
         in_core = (x_local >= core_x_bounds[0]) & (x_local <= core_x_bounds[1])
 
-        # Center/heel core gets highest weight (1.5), toe gets 1.0, outer safety halo gets 0.45
+        # Fit walkable linear terrain plane strictly on valid core rays (fallback to all valid rays)
+        core_w = (valid_ray & in_core).float()
+        fit_w = torch.where(core_w.sum(dim=-1, keepdim=True) >= 1.0, core_w, valid_ray.float())
+        fit_sum = fit_w.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        x_ref = (fit_w * x_local).sum(dim=-1, keepdim=True) / fit_sum
+        z_ref = (fit_w * ray_z_safe).sum(dim=-1, keepdim=True) / fit_sum
+        dx = x_local - x_ref
+        cov_xz = (fit_w * dx * (ray_z_safe - z_ref)).sum(dim=-1, keepdim=True)
+        var_x = (fit_w * dx.square()).sum(dim=-1, keepdim=True)
+        slope_x = (cov_xz / (var_x + 1e-4)).clamp(min=-max_walkable_slope, max=max_walkable_slope)
+        z_plane = z_ref + slope_x * dx
+
+        # Ankle/midfoot core gets highest weight (1.5), toe/heel sole gets 1.0, outer halo gets 0.45
         ray_weights = torch.where(
             in_core,
             torch.full_like(x_local, 1.5),
             torch.where(in_sole, torch.full_like(x_local, 1.0), torch.full_like(x_local, 0.45)),
         )
 
-        # Penalize both drop-offs (heel hang) and abrupt upward steps (toe jammed into riser)
-        height_dev = torch.abs(ray_z_safe - z_sole)
+        # Pure terrain discontinuity deviation (0.0 on flat ground & walkable ramps, huge on step edges / risers)
+        height_dev = torch.abs(ray_z_safe - z_plane)
         excess_dev = torch.clamp(height_dev - flat_tolerance, min=0.0, max=0.25)
         weighted_dev = torch.sum(ray_weights * excess_dev, dim=-1) / (
             torch.sum(ray_weights, dim=-1) + 1e-6
@@ -257,7 +278,23 @@ def feet_tread_safe_margin(
         flat_ratio = torch.sum(flat_mask.float(), dim=-1) / sole_count
         coverage_deficit = torch.clamp(min_flat_ratio - flat_ratio, min=0.0)
 
-        foot_pen = (weighted_dev * 10.0 + coverage_penalty_scale * coverage_deficit) * is_contact[:, idx].float()
+        # Optional front toe-to-riser clearance guard: prevents stepping too deep on a tread
+        # with the toe tip kissing the next vertical riser (exact 0.0 on flat ground & smooth ramps).
+        toe_riser_pen = torch.zeros(env.num_envs, device=env.device, dtype=torch.float32)
+        if toe_riser_guard_x is not None:
+            x0, x1 = toe_riser_guard_x
+            in_toe_guard = valid_ray & (x_local > x0) & (x_local <= x1)
+            up_step = (ray_z_safe - z_plane) > toe_riser_dz_thresh
+            span = max(x1 - x0, 1e-4)
+            prox = (1.0 - (x_local - x0) / span).clamp(min=0.0, max=1.0)
+            guard_count = in_toe_guard.float().sum(dim=-1).clamp(min=1.0)
+            toe_riser_pen = (in_toe_guard & up_step).float().mul(prox).sum(dim=-1) / guard_count
+
+        foot_pen = (
+            weighted_dev * 10.0
+            + coverage_penalty_scale * coverage_deficit
+            + toe_riser_penalty_scale * toe_riser_pen
+        ) * is_contact[:, idx].float()
         total_penalty = total_penalty + foot_pen
 
     return total_penalty
@@ -381,6 +418,127 @@ def swing_foot_clearance_stair(
     moving = (cmd[:, 0] > 0.10)
     active = single_stance & has_step_up & moving
     return torch.exp(-torch.square(deficit) / (std**2)) * active.float()
+
+
+def flat_swing_foot_clearance(
+    env: ManagerBasedRLEnv,
+    command_name: str = "base_velocity",
+    contact_sensor_cfg: SceneEntityCfg = SceneEntityCfg("contact_forces", body_names=".*_ankle_roll_link"),
+    height_scanner_cfg: SceneEntityCfg = SceneEntityCfg("height_scanner"),
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names=["left_ankle_roll_link", "right_ankle_roll_link"]),
+    height_offset: float = 0.035,
+    ahead_x_range: tuple[float, float] = (0.10, 0.45),
+    ahead_y_half: float = 0.25,
+    step_trigger_dz: float = 0.045,
+    target_clearance: float = 0.115,
+    std: float = 0.045,
+    v_ref: float = 0.8,
+) -> torch.Tensor:
+    """Velocity-weighted flat-ground swing foot clearance reward (eliminates low flat-ground shuffling).
+
+    Activates ONLY during single-stance walking on flat / mildly rough ground (no stair step up OR
+    down > step_trigger_dz ahead). Weighting by swing-foot XY speed ``clamp(v_xy / v_ref, 0, 1)``
+    keeps lift-off and touchdown completely unperturbed while rewarding a crisp human-like mid-swing
+    arc at ``target_clearance`` (11.5 cm sole height ~ 15.0 cm ankle height).
+    Returns values in ``[0, 1]`` (use with a positive reward weight).
+    """
+    asset: RigidObject = env.scene[asset_cfg.name]
+    contact_sensor: ContactSensor = env.scene.sensors[contact_sensor_cfg.name]
+    scanner = env.scene[height_scanner_cfg.name]
+
+    forces = contact_sensor.data.net_normal_forces_w.torch[:, contact_sensor_cfg.body_ids]
+    in_contact = torch.norm(forces, dim=-1) > 1.0  # (N, 2)
+    single_stance = torch.sum(in_contact.int(), dim=-1) == 1  # (N,)
+
+    foot_z = asset.data.body_pos_w.torch[:, asset_cfg.body_ids, 2] - height_offset  # (N, 2)
+    foot_vxy = torch.linalg.norm(asset.data.body_lin_vel_w.torch[:, asset_cfg.body_ids, :2], dim=-1)  # (N, 2)
+    stance_z = torch.where(in_contact[:, 0], foot_z[:, 0], foot_z[:, 1])
+    swing_z = torch.where(in_contact[:, 0], foot_z[:, 1], foot_z[:, 0])
+    swing_vxy = torch.where(in_contact[:, 0], foot_vxy[:, 1], foot_vxy[:, 0])
+
+    ray_hits_w = scanner.data.ray_hits_w.torch  # (N, R, 3)
+    pelvis_xy = asset.data.root_pos_w.torch[:, :2]
+    heading_w = asset.data.heading_w.torch
+    cos_h = torch.cos(heading_w).unsqueeze(-1)
+    sin_h = torch.sin(heading_w).unsqueeze(-1)
+    dx = ray_hits_w[..., 0] - pelvis_xy[:, 0:1]
+    dy = ray_hits_w[..., 1] - pelvis_xy[:, 1:2]
+    x_rel = cos_h * dx + sin_h * dy
+    y_rel = -sin_h * dx + cos_h * dy
+    ray_z = ray_hits_w[..., 2]
+
+    ahead_mask = (
+        torch.isfinite(ray_z)
+        & (x_rel >= ahead_x_range[0])
+        & (x_rel <= ahead_x_range[1])
+        & (torch.abs(y_rel) <= ahead_y_half)
+    )
+    z_ahead_max = torch.where(ahead_mask, ray_z, torch.full_like(ray_z, -1e3)).max(dim=-1).values
+    z_ahead_min = torch.where(ahead_mask, ray_z, torch.full_like(ray_z, +1e3)).min(dim=-1).values
+    has_valid_ahead = ahead_mask.any(dim=-1)
+    is_flat_ahead = (
+        has_valid_ahead
+        & ((z_ahead_max - stance_z) <= step_trigger_dz)
+        & ((stance_z - z_ahead_min) <= step_trigger_dz)
+    )
+
+    cmd = env.command_manager.get_command(command_name)
+    moving = torch.linalg.norm(cmd[:, :2], dim=-1) > 0.12
+    v_weight = torch.clamp(swing_vxy / max(v_ref, 1e-4), min=0.0, max=1.0)
+    z_target = stance_z + target_clearance
+    height_score = torch.exp(-torch.square(swing_z - z_target) / (std**2))
+    active = single_stance & is_flat_ahead & moving
+    return height_score * v_weight * active.float()
+
+
+def swing_foot_orientation_l2(
+    env: ManagerBasedRLEnv,
+    command_name: str = "base_velocity",
+    contact_sensor_cfg: SceneEntityCfg = SceneEntityCfg("contact_forces", body_names=".*_ankle_roll_link"),
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names=["left_ankle_roll_link", "right_ankle_roll_link"]),
+    deadband_rad: float = 0.18,
+    v_ref: float = 0.6,
+) -> torch.Tensor:
+    """Penalize excessive mid-swing foot pitch/roll tilt (toe-droop or sideways foot twist) beyond deadband.
+
+    Allows natural +-10.3 deg (0.18 rad) ankle articulation at zero cost while suppressing ugly toe-droop
+    scraping on flat ground and improving toe-to-edge clearance on stairs.
+    Returns non-negative penalty (use with a negative reward weight).
+    """
+    asset: RigidObject = env.scene[asset_cfg.name]
+    contact_sensor: ContactSensor = env.scene.sensors[contact_sensor_cfg.name]
+    forces = contact_sensor.data.net_normal_forces_w.torch[:, contact_sensor_cfg.body_ids]
+    in_contact = torch.norm(forces, dim=-1) > 1.0  # (N, 2)
+    single_stance = torch.sum(in_contact.int(), dim=-1) == 1  # (N,)
+
+    gravity_w = torch.nn.functional.normalize(asset.data.GRAVITY_VEC_W.torch, dim=-1)
+    deadband_sin = float(torch.sin(torch.tensor(deadband_rad)).item())
+    cmd = env.command_manager.get_command(command_name)
+    moving = torch.linalg.norm(cmd[:, :2], dim=-1) > 0.10
+
+    total_pen = torch.zeros(env.num_envs, device=env.device, dtype=torch.float32)
+    for idx, body_id in enumerate(asset_cfg.body_ids):
+        foot_quat = asset.data.body_quat_w.torch[:, body_id, :]
+        g_foot = quat_apply_inverse(foot_quat, gravity_w)  # (N, 3)
+        excess_xy = torch.clamp(torch.abs(g_foot[:, :2]) - deadband_sin, min=0.0)
+        foot_vxy = torch.linalg.norm(asset.data.body_lin_vel_w.torch[:, body_id, :2], dim=-1)
+        v_weight = torch.clamp(foot_vxy / max(v_ref, 1e-4), min=0.0, max=1.0)
+        swing_mask = single_stance & (~in_contact[:, idx]) & moving
+        total_pen = total_pen + torch.sum(torch.square(excess_xy), dim=-1) * v_weight * swing_mask.float()
+    return total_pen
+
+
+def base_lin_vel_y_sway_l2(
+    env: ManagerBasedRLEnv,
+    command_name: str = "base_velocity",
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    cmd_y_deadband: float = 0.05,
+) -> torch.Tensor:
+    """Penalize unwanted lateral base velocity (side-to-side waddle) during straight walking."""
+    asset: RigidObject = env.scene[asset_cfg.name]
+    cmd_y = torch.abs(env.command_manager.get_command(command_name)[:, 1])
+    straight = (cmd_y < cmd_y_deadband).float()
+    return torch.square(asset.data.root_lin_vel_b.torch[:, 1]) * straight
 
 
 def link_orientation(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:

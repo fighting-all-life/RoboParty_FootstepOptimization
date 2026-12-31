@@ -1,16 +1,18 @@
 # Copyright (c) 2025-2026, The RoboLab Project Developers.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Stage-2 Explicit Stair Geometry + Spatially Rolling 2.5D BEV Parkour configuration for Unitree G1 + Gemini 335.
+"""Stage-2 v3.3 FINAL Explicit Stair Geometry + Spatially Rolling 2.5D BEV Parkour for Unitree G1 + Gemini 335.
 
-Builds directly on top of Stage-1 ``G1ParkourSafeEnvCfg``, with:
-  1. Spatially rolling gravity-aligned 2.5D local elevation map (3 caches: bev_z_mem, bev_conf, prev_odom),
-     stationary freeze gate (ds < 2 mm), nearest-neighbor warp, distance-based blind-spot decay
-     (exp(-ds / 1.5)), 3x3 median denoising, and 1.8 cm flatness + 3x3 morphological erosion.
-  2. Automatic privileged 6-D stair geometry ground truth (arXiv:2605.09944 + phase & confidence).
-  3. Proper from-scratch safety curriculum: starts at baseline-matched gentle penalties so standing & walking
-     take off cleanly by ~1500-2500 iters, then ramps all Stage-1 SafeStair protections and activates the
-     6-DoF swing-leg CBF filter per-env once ``terrain_levels >= 1``.
+Combines ALL verified fixes for natural full-stride walking + safe zero-overhang / zero-hit stair climbing:
+  1. Terrain-only depth rendering (``mesh_prim_paths=["/World/ground"]``) + 2-zone physical self-body mask
+     (eliminates knee/arm phantom walls while preserving distant upper stairs up to z=0.80 m).
+  2. Proprioceptive foot-sole seeding on reset (eliminates the 0.67 m near-field blind-spot instant-death trap).
+  3. Decoupled dual-branch BEV encoder (8-D detached explicit stair head + 248-D PPO spatial locomotion = 256-D,
+     strictly disjoint optimizers -> zero gradient conflict).
+  4. Zero flat-ground walking distortion: pure terrain-relative ``feet_tread_safe_margin`` (exact 0.000 penalty on
+     flat ground & smooth ramps regardless of ankle heel-to-toe pitch!), ray-normalized ``feet_at_plane`` (-0.10),
+     clean ``feet_stumble`` (``force_ratio=3.0, threshold=35 N``), reward-only CBF (``apply_action_filter=False``),
+     and delayed smooth safety curriculum (``lin_vel_threshold=(0.65, 0.82)``).
 """
 
 from __future__ import annotations
@@ -44,47 +46,35 @@ from robolab.utils.noise.noise_cfg import (
     RangeBasedGaussianNoiseCfg,
 )
 
-# Stage-2 terrain generator with wider stair height generalization (0.05-0.22 m)
+# Match proven Baseline stair height curriculum (0.05-0.20 m)
 STAGE2_TERRAINS_CFG = copy.deepcopy(ROUGH_TERRAINS_CFG)
-for _st_name in ("pyramid_stairs", "pyramid_stairs_inv"):
-    if _st_name in STAGE2_TERRAINS_CFG.sub_terrains:
-        STAGE2_TERRAINS_CFG.sub_terrains[_st_name].step_height_range = (0.05, 0.22)
 
-# Only need a small ring buffer (max_delay=3 -> capacity 6) since rolling map maintains spatial history
+# Small ring buffer (max_delay=3 -> capacity 6) since rolling elevation map maintains spatial history
 BEV_DEPTH_RING_CAPACITY = 6
 
 
 @configclass
 class Stage2SafeStairCbfCfg(SafeStairCbfCfg):
-    """Only engage swing-leg CBF action filter once an env promotes onto stairs (terrain_levels >= 1)."""
+    """Reward-only CBF-RL (Eq. 22-23) gated to stairs (terrain_levels >= 2)."""
 
-    min_terrain_level: int = 1
+    enabled: bool = True
+    apply_action_filter: bool = False
+    min_terrain_level: int = 2
 
 
 @configclass
 class G1ExplicitBEVCurriculumCfg(CurriculumCfg):
-    """Extends base curriculum to smoothly ramp Stage-1 SafeStair rewards once walking stabilizes."""
+    """Delayed smooth safety curriculum: only tightens AFTER full-stride walking stabilizes (trk > 0.82)."""
 
-    feet_at_plane_weight = CurrTerm(
-        func=mdp.modify_rewards_weight,
-        params={
-            "term_name": "feet_at_plane",
-            "init_weight": -0.08,
-            "final_weight": -0.45,
-            "lin_vel_threshold": (0.55, 0.75),
-            "ang_vel_threshold": (0.0, 0.0),
-            "step_size": 0.08,
-        },
-    )
     feet_tread_safe_margin_weight = CurrTerm(
         func=mdp.modify_rewards_weight,
         params={
             "term_name": "feet_tread_safe_margin",
             "init_weight": -0.05,
-            "final_weight": -1.5,
-            "lin_vel_threshold": (0.55, 0.75),
+            "final_weight": -0.75,
+            "lin_vel_threshold": (0.65, 0.82),
             "ang_vel_threshold": (0.0, 0.0),
-            "step_size": 0.08,
+            "step_size": 0.04,
         },
     )
     swing_toe_riser_cbf_weight = CurrTerm(
@@ -92,10 +82,10 @@ class G1ExplicitBEVCurriculumCfg(CurriculumCfg):
         params={
             "term_name": "swing_toe_riser_cbf",
             "init_weight": 0.0,
-            "final_weight": 1.5,
-            "lin_vel_threshold": (0.55, 0.75),
+            "final_weight": 0.60,
+            "lin_vel_threshold": (0.65, 0.82),
             "ang_vel_threshold": (0.0, 0.0),
-            "step_size": 0.08,
+            "step_size": 0.04,
         },
     )
 
@@ -127,15 +117,20 @@ class G1ExplicitBEVObservationsCfg(ObservationsCfg):
                 "resolution": 0.04,
                 "z_clip": 0.80,
                 "foot_height_offset": 0.035,
-                "freeze_ds_thresh": 0.002,       # 2 mm stationary freeze gate
-                "yaw_ds_weight": 0.3,            # ds = |dp| + 0.3 * |dyaw|
-                "conf_decay_dist": 1.5,          # exp(-ds / 1.5) -> ~0.61 after 0.75 m
-                "fuse_diff_thresh": 0.03,        # < 3 cm: 0.7*new+0.3*old; >= 3 cm: overwrite
+                "freeze_ds_thresh": 0.002,
+                "yaw_ds_weight": 0.3,
+                "conf_decay_dist": 1.5,
+                "fuse_diff_thresh": 0.03,
                 "fuse_alpha_new": 0.7,
-                "odom_trans_drift_ratio": 0.015, # 1.5% proportional leg-odometry drift
-                "odom_yaw_noise_deg": 0.2,       # +/-0.2 deg IMU yaw noise
-                "flat_grad_thresh": 0.018,       # |dz| <= 1.8 cm flatness mask
+                "odom_trans_drift_ratio": 0.015,
+                "odom_yaw_noise_deg": 0.2,
+                "flat_grad_thresh": 0.018,
                 "flat_conf_thresh": 0.15,
+                "max_terrain_z": 0.55,
+                "self_mask_x_max": 0.25,
+                "self_mask_y_half": 0.28,
+                "self_mask_z_min": 0.22,
+                "foot_seed_conf": 0.65,
             },
             noise=None,
         )
@@ -178,10 +173,13 @@ class G1ParkourExplicitBEVEnvCfg(G1ParkourSafeEnvCfg):
         super().__post_init__()
         self.observations.depth = None
 
-        # 1. Wider stair curriculum for Stage-2 from-scratch training
+        # 1. Proven stair curriculum (0.05-0.20 m)
         self.scene.terrain.terrain_generator = STAGE2_TERRAINS_CFG
 
-        # 2. Privileged forward corridor scanner for automatic stair geometry ground truth
+        # 2. Terrain-only depth rendering (prevents raised knees/arms from writing phantom walls into bev_z_mem)
+        self.scene.camera.mesh_prim_paths = ["/World/ground"]
+
+        # 3. Privileged forward corridor scanner for automatic stair geometry ground truth
         self.scene.stair_gt_scanner = RayCasterCfg(
             prim_path="{ENV_REGEX_NS}/Robot/Geometry/pelvis",
             offset=RayCasterCfg.OffsetCfg(pos=(0.75, 0.0, 5.0)),
@@ -193,7 +191,7 @@ class G1ParkourExplicitBEVEnvCfg(G1ParkourSafeEnvCfg):
             update_period=0.02,
         )
 
-        # 3. Metric noisy depth pipeline (keep full 64x36 FOV in meters for accurate 3D back-projection)
+        # 4. Metric noisy depth pipeline (full 64x36 FOV in meters for accurate 3D back-projection)
         self.scene.camera.noise_pipeline = {
             "gaussian_noise": RangeBasedGaussianNoiseCfg(
                 min_value=DEPTH_MIN_M,
@@ -211,30 +209,34 @@ class G1ParkourExplicitBEVEnvCfg(G1ParkourSafeEnvCfg):
         }
         self.scene.camera.data_histories = {"distance_to_image_plane_noised": BEV_DEPTH_RING_CAPACITY}
 
-        # 4. Baseline-matched gentle initial safety weights -> curriculum ramps to full SafeStair strictness!
-        self.rewards.rewards.feet_at_plane.weight = -0.08
+        # 5. Crisp upright gait rewards (inherits ALL v2.2 flat lift, anti-sway, anti-catwalk, toe-riser guard & AMP)
+        self.rewards.rewards.feet_air_time_positive_biped.weight = 2.0
+        self.rewards.rewards.feet_air_time_positive_biped.params["threshold"] = 0.40
+        self.rewards.rewards.swing_foot_clearance_stair.weight = 1.5
+        self.rewards.rewards.swing_foot_clearance_stair.params["target_clearance"] = 0.050
+        self.rewards.rewards.swing_foot_clearance_stair.params["std"] = 0.06
+
+        # Exact Baseline 95-ray equivalent weight (-0.10) so flat-ground heel-to-toe roll is never punished
+        self.rewards.rewards.feet_at_plane.weight = -0.10
+        self.rewards.rewards.feet_at_plane.params["ref_num_rays"] = 95.0
+
         self.rewards.rewards.feet_tread_safe_margin.weight = -0.05
         self.rewards.rewards.swing_toe_riser_cbf.weight = 0.0
         self.rewards.rewards.volume_points_penetration_feet.weight = -1.0
         self.rewards.rewards.volume_points_penetration_knee.weight = -1.0
         self.rewards.rewards.feet_stumble.weight = -1.0
-        self.rewards.rewards.feet_stumble.params.update(
-            {
-                "force_ratio": 2.2,
-                "continuous_xy_threshold": 25.0,
-                "continuous_xy_scale": 120.0,
-            }
-        )
         self.rewards.rewards.undesired_contacts.weight = -1.0
 
-        self.curriculum.volume_points_penetration_weight_feet.params["init_weight"] = -1.0
-        self.curriculum.volume_points_penetration_weight_feet.params["final_weight"] = -35.0
-        self.curriculum.volume_points_penetration_weight_knee.params["init_weight"] = -1.0
-        self.curriculum.volume_points_penetration_weight_knee.params["final_weight"] = -35.0
-        self.curriculum.feet_stumble_weight.params["init_weight"] = -1.0
-        self.curriculum.feet_stumble_weight.params["final_weight"] = -10.0
-        self.curriculum.undesired_contacts_weight.params["init_weight"] = -1.0
-        self.curriculum.undesired_contacts_weight.params["final_weight"] = -10.0
+        for curr_term, w_init, w_final in (
+            (self.curriculum.volume_points_penetration_weight_feet, -1.0, -15.0),
+            (self.curriculum.volume_points_penetration_weight_knee, -1.0, -15.0),
+            (self.curriculum.feet_stumble_weight, -1.0, -6.0),
+            (self.curriculum.undesired_contacts_weight, -1.0, -8.0),
+        ):
+            curr_term.params["init_weight"] = w_init
+            curr_term.params["final_weight"] = w_final
+            curr_term.params["lin_vel_threshold"] = (0.65, 0.82)
+            curr_term.params["step_size"] = 0.05
 
 
 @configclass

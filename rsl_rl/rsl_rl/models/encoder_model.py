@@ -79,16 +79,49 @@ class Conv2dHeadModel(nn.Module):
         return self.head(self.conv(x).flatten(start_dim=1))
 
 
+def _build_gn_conv(
+    in_ch_0: int,
+    channels: list[int] | tuple[int, ...],
+    kernel_sizes: list[int] | tuple[int, ...],
+    strides: list[int] | tuple[int, ...],
+    paddings: list[int] | tuple[int, ...],
+    nonlinearity: str,
+    norm_type: str,
+    num_groups: int,
+) -> nn.Sequential:
+    layers: list[nn.Module] = []
+    in_channels = [in_ch_0, *list(channels)[:-1]]
+    for in_ch, out_ch, k, s, p in zip(in_channels, channels, kernel_sizes, strides, paddings):
+        use_bias = norm_type == "none"
+        layers.append(nn.Conv2d(in_ch, out_ch, kernel_size=k, stride=s, padding=p, bias=use_bias))
+        if norm_type == "group":
+            g = min(int(num_groups), int(out_ch))
+            while out_ch % g != 0 and g > 1:
+                g -= 1
+            layers.append(nn.GroupNorm(g, out_ch))
+        elif norm_type == "batch":
+            layers.append(nn.BatchNorm2d(out_ch))
+        layers.append(resolve_nn_activation(nonlinearity))
+    return nn.Sequential(*layers)
+
+
 class ExplicitBEVHeadModel(nn.Module):
-    """Stage-2 BEV CNN encoder with dual Explicit Stair Geometry + Residual heads (arXiv:2605.09944+).
+    """Stage-2 v3 Decoupled Dual-Branch BEV Encoder (total 256 dims = 8 explicit + 248 spatial locomotion).
 
-    Uses GroupNorm (not BatchNorm2d) so feature distributions are 100% invariant to batch size
-    across rollout collection (B=2048), symmetry-augmented PPO updates (B=24576), and ONNX inference (B=1).
+    Completely separates supervised explicit stair geometry from PPO spatial locomotion features:
+      1. **Explicit Geometry Branch** (``explicit_conv + explicit_trunk + cls/reg/conf``, 8 dims):
+         Trained SOLELY by ``terrain_aux_optimizer`` on ``L_terrain`` (never overwritten by PPO,
+         and detached before feeding into the MoE Actor so auxiliary updates cause zero gradient
+         conflict and zero PPO KL spikes).
+         Outputs: ``[p_flat, p_up, p_down, h_step, d_step, theta_yaw, d_next_riser, sigma_conf]``.
+      2. **Spatial Locomotion Branch** (``loco_conv + loco_head``, ``residual_dim=248`` dims):
+         Trained 100% end-to-end by PPO locomotion gradients directly on the ``6 x 50 x 25`` BEV
+         grid, preserving fine-grained 4 cm step-edge & left/right foot placement geometry without
+         being washed out by global stair parameter supervision.
 
-    Explicit head outputs (8 dims):
-      [p_flat, p_up, p_down, h_step, d_step, theta_yaw, d_next_riser, sigma_conf]
-    Residual head outputs (``residual_dim`` dims, default 48):
-      LayerNorm-stabilized non-periodic terrain cues for ramps, gaps, and irregular transitions.
+    Total output dimension defaults to ``8 + 248 = 256``, matching the Baseline depth encoder's
+    latent bandwidth (1024-D MoE input) for seamless cross-modal warm-start from Baseline MoE experts!
+    Uses GroupNorm + LayerNorm for 100% batch-size & train/eval invariance (ONNX opset-18 ready).
     """
 
     def __init__(
@@ -98,13 +131,16 @@ class ExplicitBEVHeadModel(nn.Module):
         kernel_sizes: list[int] = (3, 3, 3),
         strides: list[int] = (2, 2, 2),
         paddings: list[int] = (1, 1, 1),
-        hidden_sizes: list[int] = (128,),
+        hidden_sizes: list[int] = (256,),
+        explicit_channels: list[int] = (16, 32, 64),
+        explicit_hidden_dim: int = 128,
         num_classes: int = 3,
         num_reg_params: int = 4,  # h_step, d_step, theta_yaw, d_next_riser
-        residual_dim: int = 48,
+        residual_dim: int = 248,  # 8 + 248 = 256 (matches Baseline CNN latent dim!)
         nonlinearity: str = "elu",
-        norm_type: str = "group",  # "group" (recommended for RL) | "none" | "batch"
+        norm_type: str = "group",
         num_groups: int = 8,
+        detach_explicit: bool = True,
         **unused_kwargs,
     ) -> None:
         super().__init__()
@@ -112,43 +148,46 @@ class ExplicitBEVHeadModel(nn.Module):
         self.num_classes = int(num_classes)
         self.num_reg_params = int(num_reg_params)
         self.residual_dim = int(residual_dim)
+        self.detach_explicit = bool(detach_explicit)
 
-        layers: list[nn.Module] = []
-        in_channels = [image_shape[0], *list(channels)[:-1]]
-        for in_ch, out_ch, k, s, p in zip(in_channels, channels, kernel_sizes, strides, paddings):
-            use_bias = norm_type == "none"
-            layers.append(nn.Conv2d(in_ch, out_ch, kernel_size=k, stride=s, padding=p, bias=use_bias))
-            if norm_type == "group":
-                g = min(int(num_groups), int(out_ch))
-                while out_ch % g != 0 and g > 1:
-                    g -= 1
-                layers.append(nn.GroupNorm(g, out_ch))
-            elif norm_type == "batch":
-                layers.append(nn.BatchNorm2d(out_ch))
-            layers.append(resolve_nn_activation(nonlinearity))
-        self.conv = nn.Sequential(*layers)
-
+        # Branch A: Dedicated PPO spatial locomotion encoder (never touched by terrain_aux!)
+        self.loco_conv = _build_gn_conv(
+            image_shape[0], channels, kernel_sizes, strides, paddings, nonlinearity, norm_type, num_groups
+        )
         with torch.no_grad():
-            conv_dim = self.conv(torch.zeros(1, *image_shape)).numel()
+            loco_flat_dim = self.loco_conv(torch.zeros(1, *image_shape)).numel()
 
-        trunk_layers: list[nn.Module] = []
-        in_f = conv_dim
+        loco_layers: list[nn.Module] = []
+        in_f = loco_flat_dim
         for h_dim in hidden_sizes:
-            trunk_layers.append(nn.Linear(in_f, int(h_dim)))
-            trunk_layers.append(nn.LayerNorm(int(h_dim)))
-            trunk_layers.append(resolve_nn_activation(nonlinearity))
+            loco_layers.append(nn.Linear(in_f, int(h_dim)))
+            loco_layers.append(nn.LayerNorm(int(h_dim)))
+            loco_layers.append(resolve_nn_activation(nonlinearity))
             in_f = int(h_dim)
-        self.trunk = nn.Sequential(*trunk_layers)
-        feat_dim = in_f
+        loco_layers.append(nn.Linear(in_f, self.residual_dim))
+        loco_out_norm = nn.LayerNorm(self.residual_dim)
+        # Soft-init output scale (0.15) so cross-modal warm-start from Baseline MoE preserves full-stride
+        # walking on iter 0 without O(1) random visual shock, while gradients flow freely from step 1.
+        nn.init.constant_(loco_out_norm.weight, 0.15)
+        nn.init.zeros_(loco_out_norm.bias)
+        loco_layers.append(loco_out_norm)
+        loco_layers.append(resolve_nn_activation(nonlinearity))
+        self.loco_head = nn.Sequential(*loco_layers)
 
-        self.cls_head = nn.Linear(feat_dim, self.num_classes)
-        self.reg_head = nn.Linear(feat_dim, self.num_reg_params)
-        self.conf_head = nn.Linear(feat_dim, 1)
-        self.residual_head = nn.Sequential(
-            nn.Linear(feat_dim, self.residual_dim),
-            nn.LayerNorm(self.residual_dim),
+        # Branch B: Dedicated supervised explicit stair geometry estimator (owned solely by terrain_aux)
+        self.explicit_conv = _build_gn_conv(
+            image_shape[0], explicit_channels, kernel_sizes, strides, paddings, nonlinearity, norm_type, num_groups
+        )
+        with torch.no_grad():
+            exp_flat_dim = self.explicit_conv(torch.zeros(1, *image_shape)).numel()
+        self.explicit_trunk = nn.Sequential(
+            nn.Linear(exp_flat_dim, int(explicit_hidden_dim)),
+            nn.LayerNorm(int(explicit_hidden_dim)),
             resolve_nn_activation(nonlinearity),
         )
+        self.cls_head = nn.Linear(int(explicit_hidden_dim), self.num_classes)
+        self.reg_head = nn.Linear(int(explicit_hidden_dim), self.num_reg_params)
+        self.conf_head = nn.Linear(int(explicit_hidden_dim), 1)
 
         self.explicit_dim = self.num_classes + self.num_reg_params + 1
         total_out = self.explicit_dim + self.residual_dim
@@ -156,14 +195,19 @@ class ExplicitBEVHeadModel(nn.Module):
         self.output_dim = total_out
         self.output_channels = None
 
-    def _encode_features(self, x: torch.Tensor) -> torch.Tensor:
+    def explicit_parameters(self):
+        """Parameters owned solely by the supervised ``terrain_aux_optimizer``."""
+        for mod in (self.explicit_conv, self.explicit_trunk, self.cls_head, self.reg_head, self.conf_head):
+            yield from mod.parameters()
+
+    def _encode_explicit_feat(self, x: torch.Tensor) -> torch.Tensor:
         if x.dtype != torch.float32:
             x = x.float()
-        return self.trunk(self.conv(x).flatten(start_dim=1))
+        return self.explicit_trunk(self.explicit_conv(x).flatten(start_dim=1))
 
     def predict_explicit_raw(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return (cls_logits [B,3], reg_params [B,4], conf_pred [B,1]) for supervised L_terrain."""
-        feat = self._encode_features(x)
+        feat = self._encode_explicit_feat(x)
         cls_logits = self.cls_head(feat)
         reg_raw = self.reg_head(feat)
         h_step = F.softplus(reg_raw[:, 0:1])
@@ -175,16 +219,24 @@ class ExplicitBEVHeadModel(nn.Module):
         return cls_logits, reg_params, conf_pred
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        feat = self._encode_features(x)
-        cls_probs = F.softmax(self.cls_head(feat), dim=-1)
-        reg_raw = self.reg_head(feat)
+        if x.dtype != torch.float32:
+            x = x.float()
+        # 1. Explicit stair geometry token (8 dims, detached from PPO gradients -> zero conflict)
+        exp_feat = self.explicit_trunk(self.explicit_conv(x).flatten(start_dim=1))
+        cls_probs = F.softmax(self.cls_head(exp_feat), dim=-1)
+        reg_raw = self.reg_head(exp_feat)
         h_step = F.softplus(reg_raw[:, 0:1])
         d_step = F.softplus(reg_raw[:, 1:2])
         theta_yaw = 1.5707963 * torch.tanh(reg_raw[:, 2:3])
         d_next_riser = F.softplus(reg_raw[:, 3:4])
-        conf_pred = torch.sigmoid(self.conf_head(feat))
-        e_res = self.residual_head(feat)
-        return torch.cat((cls_probs, h_step, d_step, theta_yaw, d_next_riser, conf_pred, e_res), dim=-1)
+        conf_pred = torch.sigmoid(self.conf_head(exp_feat))
+        e_exp = torch.cat((cls_probs, h_step, d_step, theta_yaw, d_next_riser, conf_pred), dim=-1)
+        if self.detach_explicit:
+            e_exp = e_exp.detach()
+
+        # 2. High-bandwidth PPO spatial locomotion features (248 dims)
+        e_loco = self.loco_head(self.loco_conv(x).flatten(start_dim=1))
+        return torch.cat((e_exp, e_loco), dim=-1)
 
 
 class EncoderModel(CNNModel):
@@ -257,7 +309,7 @@ class EncoderMoEModel(EncoderModel):
 
 
 class ExplicitBEVEncoderMoEModel(CNNModel):
-    """Stage-2 Parkour MoE actor backed by ExplicitBEVHeadModel (explicit geometry + residual)."""
+    """Stage-2 v3 Parkour MoE actor backed by decoupled ExplicitBEVHeadModel (8 explicit + 248 spatial = 256)."""
 
     def __init__(
         self,

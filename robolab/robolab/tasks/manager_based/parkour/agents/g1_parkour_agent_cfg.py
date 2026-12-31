@@ -22,33 +22,36 @@ class RslRlExplicitBEVEncoderMoEModelCfg(RslRlEncoderMoEModelCfg):
         "kernel_sizes": [3, 3, 3],
         "strides": [2, 2, 2],
         "paddings": [1, 1, 1],
-        "hidden_sizes": [128],
+        "hidden_sizes": [256],
+        "explicit_channels": [16, 32, 64],
+        "explicit_hidden_dim": 128,
         "num_classes": 3,
         "num_reg_params": 4,
-        "residual_dim": 48,
+        "residual_dim": 248,  # 8 explicit + 248 PPO spatial = 256 (1:1 match with Baseline CNN latent!)
         "nonlinearity": "elu",
         "norm_type": "group",
         "num_groups": 8,
+        "detach_explicit": True,
     }
 
 
 @configclass
 class RslRlTerrainAuxCfg:
-    """Post-PPO explicit stair geometry supervised auxiliary loss (arXiv:2605.09944 Eq. 8-9)."""
+    """Decoupled post-PPO explicit stair geometry supervised loss (updates explicit_branch only)."""
 
     enabled: bool = True
     bev_obs_group: str = "bev"
     gt_obs_group: str = "terrain_gt"
-    alpha: float = 0.5
+    alpha: float = 1.0
     lambda_cls: float = 0.6
     lambda_h: float = 1.0
     lambda_d: float = 1.0
     lambda_riser: float = 1.0
     lambda_yaw: float = 0.5
     lambda_conf: float = 0.5
-    learning_rate: float = 1.5e-4
+    learning_rate: float = 3.0e-4
     weight_decay: float = 1.0e-5
-    max_grad_norm: float = 0.5
+    max_grad_norm: float = 1.0
     num_epochs: int = 1
 
 
@@ -79,6 +82,13 @@ class G1ParkourSafeAmpRunnerCfg(G1ParkourAmpRunnerCfg):
     experiment_name = "g1_29dof_parkour_gemini335_safestair"
     wandb_project = "g1_29dof_parkour_gemini335_safestair"
 
+    def __post_init__(self):
+        super().__post_init__()
+        # Soften AMP discriminator & boost style scale so clean upright human gait guides flat + stair walking
+        self.algorithm.amp_cfg.disc_learning_rate = 2.5e-5
+        self.algorithm.amp_cfg.grad_penalty_scale = 10.0
+        self.algorithm.amp_cfg.amp_discriminator.style_reward_scale = 2.5
+
 
 @configclass
 class G1ParkourExplicitBEVAmpRunnerCfg(G1ParkourAmpRunnerCfg):
@@ -86,7 +96,7 @@ class G1ParkourExplicitBEVAmpRunnerCfg(G1ParkourAmpRunnerCfg):
     wandb_project = "g1_29dof_parkour_gemini335_explicit_bev"
     compact_depth_history = False
     depth_history_offsets = ()
-    max_iterations = 20000
+    max_iterations = 15000
     obs_groups = {
         "actor": ["policy", "bev"],
         "critic": ["critic"],
@@ -119,15 +129,15 @@ class G1ParkourExplicitBEVAmpRunnerCfg(G1ParkourAmpRunnerCfg):
         ),
         amp_cfg=RslRlAmpCfg(
             disc_obs_buffer_size=100,
-            grad_penalty_scale=5.0,
+            grad_penalty_scale=10.0,
             disc_trunk_weight_decay=1.0e-4,
             disc_linear_weight_decay=1.0e-2,
-            disc_learning_rate=1.0e-4,
+            disc_learning_rate=2.5e-5,
             disc_max_grad_norm=1.0,
             amp_discriminator=RslRlAmpCfg.AMPDiscriminatorCfg(
                 hidden_dims=[512, 256],
                 activation="ReLU",
-                style_reward_scale=2.0,
+                style_reward_scale=2.5,
                 task_style_lerp=0.3,
             ),
             loss_type="LSGAN",

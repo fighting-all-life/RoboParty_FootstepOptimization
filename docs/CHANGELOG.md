@@ -90,3 +90,21 @@
 5. **实机长训核验**：
    - 阶段一（SafeStair）圆满完成全部 6,000 轮续训（`model_16499.pt`）；
    - 阶段二 v2 已启动正式 20,000 轮训练，前 70 轮 `Loss/learning_rate` 稳居 `2.56e-4`（对齐 Baseline，彻底解决 v1 在 `iter 20` 跌至 `1e-5` 的问题），`feet_stumble` 下降 6.5×，`terrain/cls_acc` 70 轮即达 `87.3%`。
+### 2026-12-29 ~ 2026-12-31：SafeStair v2 → v2.2 FINAL 与 ExplicitBEV v3.1 → v3.3 FINAL 全面重构与分分支整理
+
+针对早期 SafeStair v1 与 ExplicitBEV v2 在 200 Hz MuJoCo 双视角评测中暴露的**平地拖步/小碎步、训练期 CBF 拐杖依赖、自遮挡假墙、梯面踏深过高顶立面、平地抬腿偏低与左右晃动**五大核心问题，完成彻底重构并经全套物理单测与真机级仿真验证：
+
+#### 1. Stage 1 · SafeStair v2 → v2.2 FINAL（独立分支 `stage1-safestair`，零额外实机部署节点）
+- **纯地形相对安全踏面（零平地误伤）**（`rewards.py`）：将 `feet_tread_safe_margin` 改写为**纯地形斜率限幅平面拟合**（`max_walkable_slope=0.35`, `flat_tolerance=0.025`, `contact_threshold=15.0`），彻底解耦踝关节蹬地俯仰——平地 25° 蹬地抬踵与 12° 光滑斜坡惩罚严格为 **`0.0000`**，仅在台阶棱悬空或深沟时产生强梯度；
+- **前方 `+5 cm` 脚尖防顶立面护栏**（`rewards.py`, `g1_parkour_safe_env_cfg.py`）：将足底高度扫描仪向前不对称拓展至 `x ∈ [-7.5, +17.5] cm`（`182` 射线，`feet_at_plane` 通过 `ref_num_rays=95.0` 自动对齐 Baseline 尺度），新增 `toe_riser_guard_x=(0.125, 0.175), toe_riser_penalty_scale=2.5`，将最优落脚位双向锁定在 **`ank = +8~+11 cm` 黄金居中区**（`30 cm` 标准梯居中与 `26 cm` 窄梯居中均严格 `0.0000`，踏深至 `ank=+16.7 cm` 施加 `1.0936` 强推回）；
+- **纯奖励版 CBF-RL（消除 Sim2Sim 拐杖落差）**：设 `apply_action_filter=False, min_terrain_level=2`，策略完全内化摆动腿过棱净空；配合 `feet_stumble(force_ratio=3.0, continuous_xy_threshold=35.0)`，v2 完训版（`model_27499.pt`）在 14 cm × 30 cm 八级楼梯实测达 **`8/8` 登顶零摔倒、平均支撑率 `99.6%`（最低 `98.1%`）、`0` 次脚踝悬空、`0.0 cm` 脚后跟悬空、`terrain_levels = 5.18`**；
+- **平地舒展步态与防晃动全套升级（v2.2 FINAL）**：
+  - 治“腿平地抬不动 + 脚尖下垂”：新增速度加权平地抬脚奖励 `flat_swing_foot_clearance`（`weight=+1.2`, 目标脚底 `11.5 cm` / 踝高 `15.0 cm`，上下楼自动关闭）与 `±10.3°` 免费死区的 `swing_foot_orientation_l2`（`weight=-0.8`）；
+  - 治“猫步内扣 + 外八扭胯”：按 G1 实测站姿脚宽 `23.70 cm` / 膝宽 `23.72 cm`，将 `feet_close_y_gauss` / `knee_close_y_gauss` 阈值提至 `0.21 / 0.20 m`（`-1.5`），`leg_yaw_deviation` 强化至 `-0.35`（`scale=2.0`），新增 `ankle_roll_deviation (-0.25)`；
+  - 治“左右横摆”：新增直行横向速度阻尼 `base_lin_vel_y_sway_l2 (-1.5)`、骨盆本体姿态锁 `pelvis_base_orientation_l2 (-2.5)`、躯干姿态锁 `-4.0`、骨盆+躯干双角速度阻尼 `-0.30`、腰部横滚/偏航锁 `-1.5` + 俯仰 `-0.3` + 髋外展 `-0.25`；
+  - **AMP 步态风格激活**：清洗 `g1_amp` 剔除 3 条大幅摆腰的 `stairs_climbing_jog_*`（保留 13 条，`neutral_walk` ×3、`stairs_climbing_up_start` ×2），软化判别器（`disc_lr=2.5e-5, gp=10.0, style_reward_scale=2.5`），实训前 832 轮 `AMP/style_reward` 即从 `0.0084` 跃升至 **`0.0137`**（创历史新高）。
+
+#### 2. Stage 2 · ExplicitBEV v3.1 → v3.3 FINAL（独立分支 `stage2-explicit-bev`）
+- **纯地形光追 + 2 区物理自遮挡掩码 + 复位足底播撒**（`g1_parkour_explicit_bev_env_cfg.py`, `bev_exteroception.py`, `scripts/deploy_g1_bev_rolling_preprocess.py`）：训练端深度相机仅对 `/World/ground` 求交并叠加近身 2 区自遮挡掩码（彻底消除抬膝/摆臂写入 BEV 的假墙），复位瞬间按足底高度播撒 `foot_seed_conf=0.65` 消除 `0.67 m` 盲区初态陷阱；
+- **解耦双分支 `ExplicitBEVEncoderMoEModel` + 严格隔离双优化器**（`encoder_model.py`, `ppo_amp.py`）：`8-D` 显式楼梯几何头（`detach_explicit=True`）+ `248-D` PPO 空间分支 = `256-D`（与 Baseline 潜向量 1:1 等宽），`PPOAMP` 主优化器与 `terrain_aux_optimizer` 严格不相交、零梯度冲突；实测 `9000` 轮显式头达 **`cls_acc = 97.52%`, `mae_h = 0.89 cm`, `mae_d = 1.36 cm`, `mae_riser = 4.57 cm`, `mae_yaw = 2.98°`**；
+- **v3.3 FINAL 全量继承**：完整继承 Stage 1 v2.2 全部平地抬脚、防脚尖下垂、防内扣外八、直行横向阻尼、前方 `+5 cm` 脚尖防顶立面护栏及清洗 AMP 配置。

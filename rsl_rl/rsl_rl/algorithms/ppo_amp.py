@@ -317,16 +317,93 @@ class PPOAMP(PPO):
                 if k in target_sd and tuple(target_sd[k].shape) == tuple(v.shape)
             }
             self._raw_actor.load_state_dict(matched, strict=False)
-            # Gently revive overly-tight exploration stds (floor 0.45) so BEV visual pathway adapts smoothly.
-            # Keep critic & AMP discriminator FRESH (loading a saturated 21.5k-iter discriminator suppresses
-            # early style_reward to ~0.001 and slows initial takeoff).
+
+            # Bias-Folded Cross-Modal Manifold Alignment (Stage2-v3.5):
+            # Pretrained depth MoE experts expect the teacher depth CNN's ReLU flat-ground manifold
+            # z_flat (norm ~10.7). Feeding an unaligned zero-centered BEV latent causes a step 0->2
+            # action explosion (act_max: 2.8 -> 7.0 -> 14.7 -> 3-step self-collision death).
+            # We reconstruct the teacher depth CNN from the checkpoint, evaluate z_flat & initial z_bev0,
+            # gently damp initial visual weights (0.20 on 8-D explicit head, 0.35 on 248-D spatial head),
+            # and fold the exact linear offset (W_vis_old @ z_flat - W_vis_new @ z_bev0) into the bias of
+            # mlp.gate[0] and all MoE experts[k][0]. Zero architecture change, 100% ONNX-compatible!
+            bias_fold_msg = "no-bias-fold"
+            try:
+                from rsl_rl.models.encoder_model import Conv2dHeadModel
+
+                depth_sd = {k[len("cnns.depth."):]: v for k, v in actor_sd.items() if k.startswith("cnns.depth.")}
+                conv_ws = [(k, v) for k, v in depth_sd.items() if k.endswith(".weight") and v.ndim == 4]
+                lin_ws = [(k, v) for k, v in depth_sd.items() if k.endswith(".weight") and v.ndim == 2]
+                in_ch = int(conv_ws[0][1].shape[1])
+                channels = [int(v.shape[0]) for _, v in conv_ws]
+                hidden_sizes = [int(v.shape[0]) for _, v in lin_ws[:-1]] if len(lin_ws) > 1 else [256]
+                out_sz = int(lin_ws[-1][1].shape[0])
+
+                teacher_cnn = Conv2dHeadModel(
+                    (in_ch, 18, 32),
+                    channels=channels,
+                    kernel_sizes=[3] * len(channels),
+                    strides=[1, 2, 1] if len(channels) == 3 else [1] * len(channels),
+                    paddings=[1] * len(channels),
+                    hidden_sizes=hidden_sizes,
+                    output_size=out_sz,
+                    nonlinearity="ReLU",
+                    use_maxpool=True,
+                    last_activation="ReLU",
+                    input_dtype="uint8",
+                    input_range=(0.0, 255.0),
+                ).to(self.device)
+                teacher_cnn.load_state_dict(depth_sd, strict=True)
+                teacher_cnn.eval()
+
+                # Synthetic Gemini 335 35-deg flat-ground depth crop (18x32): far 2.6m (top) -> near 0.68m (bottom)
+                ys = torch.linspace(2.6, 0.68, 18, device=self.device).view(1, 1, 18, 1).expand(1, in_ch, 18, 32)
+                flat_depth_u8 = ((ys - 0.15) / (3.0 - 0.15) * 255.0).clamp(0.0, 255.0).round().to(torch.uint8)
+
+                # Synthetic flat seeded BEV matching bev_exteroception.py reset state (6 x 50 x 25)
+                flat_bev = torch.zeros(1, 6, 50, 25, device=self.device, dtype=torch.float32)
+                flat_bev[:, 3, 24:, :] = 1.0
+                flat_bev[:, 4, 2:24, :] = 0.5
+                flat_bev[:, 4, 24:, :] = 1.0
+                flat_bev[:, 5, 3:, :] = 1.0
+
+                bev_cnn = self._raw_actor.cnns["bev"]
+                was_training = bev_cnn.training
+                bev_cnn.eval()
+                with torch.no_grad():
+                    z_flat = teacher_cnn(flat_depth_u8)[0]
+                    z_bev0 = bev_cnn(flat_bev)[0]
+                    vis_start = int(self._raw_actor.obs_dim)
+                    exp_dim = int(getattr(bev_cnn, "explicit_dim", 8))
+                    first_layers = []
+                    if hasattr(self._raw_actor.mlp, "gate") and len(self._raw_actor.mlp.gate) > 0:
+                        first_layers.append(self._raw_actor.mlp.gate[0])
+                    if hasattr(self._raw_actor.mlp, "experts"):
+                        for exp in self._raw_actor.mlp.experts:
+                            if len(exp) > 0:
+                                first_layers.append(exp[0])
+                    for layer in first_layers:
+                        w_vis_old = layer.weight[:, vis_start:].clone()
+                        layer.weight[:, vis_start : vis_start + exp_dim].mul_(0.20)
+                        layer.weight[:, vis_start + exp_dim :].mul_(0.35)
+                        w_vis_new = layer.weight[:, vis_start:]
+                        layer.bias.add_(w_vis_old @ z_flat - w_vis_new @ z_bev0)
+                    bias_fold_msg = (
+                        f"bias-folded {len(first_layers)} MoE first layers "
+                        f"(z_flat_norm={float(z_flat.norm()):.2f}, z_bev0_norm={float(z_bev0.norm()):.2f})"
+                    )
+                if was_training:
+                    bev_cnn.train()
+            except Exception as exc:
+                bias_fold_msg = f"bias-fold-skipped ({exc})"
+
+            # Gently revive overly-tight exploration stds (floor 0.42) so BEV visual pathway adapts smoothly.
+            # Keep critic & AMP discriminator FRESH (loading a saturated discriminator suppresses early style_reward).
             if hasattr(self._raw_actor, "distribution") and hasattr(self._raw_actor.distribution, "log_std_param"):
                 with torch.no_grad():
-                    self._raw_actor.distribution.log_std_param.clamp_(min=math.log(0.45))
+                    self._raw_actor.distribution.log_std_param.clamp_(min=math.log(0.42))
             print(
-                f"[INFO][Stage2-v3.1 WarmStart] Transferred {len(matched)}/{len(target_sd)} actor tensors "
-                f"(obs_normalizer + MoE experts + distribution, std>=0.45) from depth baseline; "
-                f"BEV encoder, critic & AMP discriminator initialized fresh (starting from iteration 0)."
+                f"[INFO][Stage2-v3.5 BiasFold WarmStart] Transferred {len(matched)}/{len(target_sd)} actor tensors, "
+                f"{bias_fold_msg}, std>=0.42; BEV encoder, critic & AMP discriminator initialized fresh (iter 0)."
             )
             return False
 

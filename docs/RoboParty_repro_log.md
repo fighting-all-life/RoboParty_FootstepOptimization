@@ -1,6 +1,6 @@
 # RoboParty G1 Gemini 335 复现实时日志
 
-- 工作区：`/home/daji/users/zhangxingming/Human/RoboParty`
+- 工作区：`/path/to/RoboParty`
 - 当前基线：用户最新的 `roboparty_train_G1_Parkour_路线B执行方案.md`，Orbbec Gemini 335、35° 支架版
 - 默认相机模式：`raw_depth`。训练、Sim2Sim、实机必须保持同一模式
 - 记录约定：每次执行后追加时间、命令、结果、差异和下一步

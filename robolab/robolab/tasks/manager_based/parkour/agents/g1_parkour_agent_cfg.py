@@ -87,7 +87,7 @@ class G1ParkourSafeAmpRunnerCfg(G1ParkourAmpRunnerCfg):
         # Soften AMP discriminator & boost style scale so clean upright human gait guides flat + stair walking
         self.algorithm.amp_cfg.disc_learning_rate = 2.5e-5
         self.algorithm.amp_cfg.grad_penalty_scale = 10.0
-        self.algorithm.amp_cfg.amp_discriminator.style_reward_scale = 2.5
+        self.algorithm.amp_cfg.amp_discriminator.style_reward_scale = 3.2
 
 
 @configclass
@@ -137,7 +137,7 @@ class G1ParkourExplicitBEVAmpRunnerCfg(G1ParkourAmpRunnerCfg):
             amp_discriminator=RslRlAmpCfg.AMPDiscriminatorCfg(
                 hidden_dims=[512, 256],
                 activation="ReLU",
-                style_reward_scale=2.5,
+                style_reward_scale=3.2,
                 task_style_lerp=0.3,
             ),
             loss_type="LSGAN",

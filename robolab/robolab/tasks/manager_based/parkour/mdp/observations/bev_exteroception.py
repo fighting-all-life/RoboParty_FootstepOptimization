@@ -211,9 +211,10 @@ class gemini335_local_bev(ManagerTermBase):
         self._fwd_corr_mask = (
             (self._grid_x >= 0.0) & (self._grid_x <= 1.2) & (torch.abs(self._grid_y) <= 0.30)
         )
-        # Proprioceptive under-foot support patch seeded on reset (eliminates 0.67 m near-field black hole)
+        # Proprioceptive reset ground seeding across full 0.67 m near-field blind zone (x in [-0.20, +0.72] m)
+        # Eliminates the 0.25-0.67 m startup black hole on steps 1-2; live camera immediately overwrites at conf=1.0.
         self._foot_seed_mask = (
-            (self._grid_x >= -0.15) & (self._grid_x <= 0.25) & (torch.abs(self._grid_y) <= 0.25)
+            (self._grid_x >= -0.20) & (self._grid_x <= 0.72) & (torch.abs(self._grid_y) <= 0.30)
         )
 
         self.reset()

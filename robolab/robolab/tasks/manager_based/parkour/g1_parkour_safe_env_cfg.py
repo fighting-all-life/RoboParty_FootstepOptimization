@@ -1,7 +1,7 @@
 # Copyright (c) 2025-2026, The RoboLab Project Developers.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Stage-1 Safe Stair-Climbing Parkour configuration (v2.2 FINAL) for Unitree G1 (29-DoF) + Orbbec Gemini 335.
+"""Stage-1 Safe Stair-Climbing Parkour configuration (v2.4 NaturalWalk) for Unitree G1 (29-DoF) + Orbbec Gemini 335.
 
 Strictly preserves the observation, action, and minimal ONNX deployment interfaces of ``G1_29DoF-Parkour``
 so checkpoints from Baseline (e.g. ``model_21500.pt``) can be seamlessly resumed with zero Sim2Real overhead.
@@ -63,10 +63,10 @@ SAFE_FEET_VOLUME_POINTS_GRID = Grid3dPointsGeneratorCfg(
     z_num=6,
 )
 
-# Asymmetric Cipriano R1 + front toe-to-riser guard ray patch:
-# x in [-0.075, +0.175] m (-2.0 cm behind heel, +5.0 cm ahead of toe), y in [-0.03, +0.03] m (26x7=182 rays)
-SAFE_FOOT_HEIGHT_SCAN_CENTER = (0.050, 0.0)
-SAFE_FOOT_HEIGHT_SCAN_SIZE = (0.25, 0.06)
+# Asymmetric Cipriano R1 + 6 cm front toe-to-riser guard ray patch:
+# x in [-0.075, +0.185] m (-2.0 cm behind heel, +6.0 cm ahead of toe), y in [-0.03, +0.03] m (27x7=189 rays)
+SAFE_FOOT_HEIGHT_SCAN_CENTER = (0.055, 0.0)
+SAFE_FOOT_HEIGHT_SCAN_SIZE = (0.26, 0.06)
 
 # 8 cm virtual edge cylinder detection envelope so CBF anticipates edges cleanly
 SAFE_EDGE_CYLINDER_RADIUS = 0.08
@@ -165,22 +165,22 @@ class G1SafeStairCurriculumCfg(CurriculumCfg):
         func=mdp.modify_rewards_weight,
         params={
             "term_name": "feet_tread_safe_margin",
-            "init_weight": -0.20,
-            "final_weight": -0.80,
-            "lin_vel_threshold": (0.62, 0.80),
+            "init_weight": -0.45,
+            "final_weight": -1.50,
+            "lin_vel_threshold": (0.55, 0.72),
             "ang_vel_threshold": (0.0, 0.0),
-            "step_size": 0.05,
+            "step_size": 0.06,
         },
     )
     swing_toe_riser_cbf_weight = CurrTerm(
         func=mdp.modify_rewards_weight,
         params={
             "term_name": "swing_toe_riser_cbf",
-            "init_weight": 0.10,
-            "final_weight": 0.60,
-            "lin_vel_threshold": (0.62, 0.80),
+            "init_weight": 0.15,
+            "final_weight": 0.75,
+            "lin_vel_threshold": (0.55, 0.72),
             "ang_vel_threshold": (0.0, 0.0),
-            "step_size": 0.05,
+            "step_size": 0.06,
         },
     )
 
@@ -191,7 +191,7 @@ class G1SafeParkourRewardsCfg(ParkourRewardsCfg):
 
     feet_tread_safe_margin = RewTerm(
         func=mdp.feet_tread_safe_margin,
-        weight=-0.20,
+        weight=-0.45,
         params={
             "contact_sensor_cfg": SceneEntityCfg(
                 "contact_forces", body_names=["left_ankle_roll_link", "right_ankle_roll_link"], preserve_order=True
@@ -203,22 +203,22 @@ class G1SafeParkourRewardsCfg(ParkourRewardsCfg):
             ),
             "height_offset": 0.035,
             "flat_tolerance": 0.025,
-            "min_flat_ratio": 0.82,
+            "min_flat_ratio": 0.85,
             "contact_threshold": 15.0,
             "sole_x_bounds": (-0.055, 0.125),
-            "core_x_bounds": (-0.035, 0.070),  # protects ankle center (0.0) cleanly without freezing narrow-stair gait
-            "coverage_penalty_scale": 1.5,
+            "core_x_bounds": (-0.045, 0.070),  # strong rear ankle-overhang guard (-4.5 cm behind ankle axis)
+            "coverage_penalty_scale": 2.5,
             "max_walkable_slope": 0.35,        # exact 0.000 penalty on flat ground & smooth ramps <= 19.3 deg
-            "toe_riser_guard_x": (0.125, 0.175),  # 5 cm front toe-to-riser clearance guard -> centers landing at ank=+8..+11 cm
+            "toe_riser_guard_x": (0.125, 0.185),  # 6 cm front toe-to-riser guard -> locks landing at ank=+8..+11.5 cm
             "toe_riser_dz_thresh": 0.04,
-            "toe_riser_penalty_scale": 2.5,
+            "toe_riser_penalty_scale": 6.0,    # 4.5x stronger deep-step pushback vs v2.2; exact 0.000 when centered!
         },
     )
 
     # --- Crisp upright flat-ground gait + anti-sway + anti-catwalk stability (v2.2 FINAL) ---
     flat_swing_foot_clearance = RewTerm(
         func=mdp.flat_swing_foot_clearance,
-        weight=1.2,
+        weight=0.35,
         params={
             "command_name": "base_velocity",
             "contact_sensor_cfg": SceneEntityCfg(
@@ -232,14 +232,14 @@ class G1SafeParkourRewardsCfg(ParkourRewardsCfg):
             "ahead_x_range": (0.10, 0.45),
             "ahead_y_half": 0.25,
             "step_trigger_dz": 0.045,
-            "target_clearance": 0.115,  # 11.5 cm sole lift (~15.0 cm ankle height -> crisp human stride)
-            "std": 0.045,
+            "target_clearance": 0.085,  # 8.5 cm natural flat-ground sole clearance (eliminates 16 cm high-knee marching!)
+            "std": 0.040,
             "v_ref": 0.8,
         },
     )
     swing_foot_orientation_l2 = RewTerm(
         func=mdp.swing_foot_orientation_l2,
-        weight=-0.8,
+        weight=-0.20,
         params={
             "command_name": "base_velocity",
             "contact_sensor_cfg": SceneEntityCfg(
@@ -254,7 +254,7 @@ class G1SafeParkourRewardsCfg(ParkourRewardsCfg):
     )
     base_lin_vel_y_sway_l2 = RewTerm(
         func=mdp.base_lin_vel_y_sway_l2,
-        weight=-1.5,
+        weight=-3.0,
         params={"command_name": "base_velocity", "cmd_y_deadband": 0.05},
     )
     pelvis_base_orientation_l2 = RewTerm(
@@ -264,7 +264,7 @@ class G1SafeParkourRewardsCfg(ParkourRewardsCfg):
     )
     waist_roll_yaw_deviation = RewTerm(
         func=mdp.joint_deviation_l2,
-        weight=-1.5,
+        weight=-3.0,
         params={
             "asset_cfg": SceneEntityCfg("robot", joint_names=["waist_roll_joint", "waist_yaw_joint"]),
         },
@@ -394,8 +394,8 @@ class G1ParkourSafeEnvCfg(G1ParkourEnvCfg):
             }
 
         # 4. Crisp upright walking + anti-sway + anti-catwalk + balanced stair safety tuning (v2.2 FINAL)!
-        self.rewards.rewards.feet_air_time_positive_biped.weight = 2.0
-        self.rewards.rewards.feet_air_time_positive_biped.params["threshold"] = 0.40
+        self.rewards.rewards.feet_air_time_positive_biped.weight = 1.0
+        self.rewards.rewards.feet_air_time_positive_biped.params["threshold"] = 0.32
 
         # Suppress torso+pelvis roll/pitch sway (torso roll +-6.8 deg -> upright)
         self.rewards.rewards.pelvis_orientation_l2.weight = -4.0
@@ -404,11 +404,13 @@ class G1ParkourSafeEnvCfg(G1ParkourEnvCfg):
             "robot", body_names=["pelvis", "torso_link"]
         )
 
-        # Eliminate catwalk inner-crossing (G1 nominal standing width = 23.7 cm) & outward hip-yaw twist
-        self.rewards.rewards.feet_close_y_gauss.weight = -1.5
-        self.rewards.rewards.feet_close_y_gauss.params["threshold"] = 0.21
-        self.rewards.rewards.knee_close_y_gauss.weight = -1.5
-        self.rewards.rewards.knee_close_y_gauss.params["threshold"] = 0.20
+        # Balanced natural stance width (0.18 m blocks <15 cm catwalk WITHOUT forcing 27 cm penguin waddle!)
+        self.rewards.rewards.feet_close_y_gauss.weight = -1.0
+        self.rewards.rewards.feet_close_y_gauss.params["threshold"] = 0.18
+        self.rewards.rewards.feet_close_y_gauss.params["std"] = 0.08
+        self.rewards.rewards.knee_close_y_gauss.weight = -1.0
+        self.rewards.rewards.knee_close_y_gauss.params["threshold"] = 0.18
+        self.rewards.rewards.knee_close_y_gauss.params["std"] = 0.08
         self.rewards.rewards.leg_yaw_deviation.weight = -0.35
 
         # Rebalance AMP clips: boost clean upright walking & stair-up, exclude high-roll stair-jogging clips
@@ -438,7 +440,7 @@ class G1ParkourSafeEnvCfg(G1ParkourEnvCfg):
                 "tolerance": SAFE_FEET_EDGE_TOLERANCE,
                 "subtract_tolerance": True,
                 "static_vel_floor": 0.15,
-                "stairs_weight_min": 0.25,
+                "stairs_weight_min": 0.50,  # stronger toe-cap penalty near next riser
                 "stairs_weight_max": 1.0,
             }
         )

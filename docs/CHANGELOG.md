@@ -108,3 +108,23 @@
 - **纯地形光追 + 2 区物理自遮挡掩码 + 复位足底播撒**（`g1_parkour_explicit_bev_env_cfg.py`, `bev_exteroception.py`, `scripts/deploy_g1_bev_rolling_preprocess.py`）：训练端深度相机仅对 `/World/ground` 求交并叠加近身 2 区自遮挡掩码（彻底消除抬膝/摆臂写入 BEV 的假墙），复位瞬间按足底高度播撒 `foot_seed_conf=0.65` 消除 `0.67 m` 盲区初态陷阱；
 - **解耦双分支 `ExplicitBEVEncoderMoEModel` + 严格隔离双优化器**（`encoder_model.py`, `ppo_amp.py`）：`8-D` 显式楼梯几何头（`detach_explicit=True`）+ `248-D` PPO 空间分支 = `256-D`（与 Baseline 潜向量 1:1 等宽），`PPOAMP` 主优化器与 `terrain_aux_optimizer` 严格不相交、零梯度冲突；实测 `9000` 轮显式头达 **`cls_acc = 97.52%`, `mae_h = 0.89 cm`, `mae_d = 1.36 cm`, `mae_riser = 4.57 cm`, `mae_yaw = 2.98°`**；
 - **v3.3 FINAL 全量继承**：完整继承 Stage 1 v2.2 全部平地抬脚、防脚尖下垂、防内扣外八、直行横向阻尼、前方 `+5 cm` 脚尖防顶立面护栏及清洗 AMP 配置。
+### 2026-12-31 ~ 2027-01-01：Stage 1 SafeStair v2.3 满分验收 + v2.4 NaturalWalk 平地自然步态修复 & Stage 2 ExplicitBEV v3.4/v3.5 BiasFold 跨模态热启动突破
+
+#### 1. Stage 1 · SafeStair v2.3 FINAL（`model_29998.pt`）—— 200 Hz MuJoCo 楼梯全项满分
+- **双向强化居中踏面（189 射线）**：足底扫描仪前扩至 `x ∈ [-7.5, +18.5] cm`（`27 × 7 = 189` 射线，`feet_at_plane` 自动按 `ref_num_rays=95.0` 等价归一化），前方脚尖护栏 `toe_riser_guard_x = (0.125, 0.185)`、`toe_riser_penalty_scale: 2.5 → 6.0`（深踏惩罚增强 4.5×，居中 `ank = +8..+11.5 cm` 与平地 25° 蹬地仍严格 `0.0000`），后方 `core_x_bounds = (-0.045, 0.070)`、`min_flat_ratio = 0.85`、`coverage_penalty_scale = 2.5`，课程校准为 `init = -0.45 → final = -1.50`、`lin_vel_threshold = (0.55, 0.72)`，`volume_points_penetration_feet.stairs_weight_min: 0.25 → 0.50`；
+- **消除宽步企鹅晃动**：将 `feet_close_y_gauss / knee_close_y_gauss` 从 `0.21 m` 回调至 `0.18 m, std=0.08, weight=-1.0`（对齐 G1 髋宽 `23.7 cm`），加倍 `waist_roll_yaw_deviation` 与 `base_lin_vel_y_sway_l2`（`-1.5 → -3.0`）；
+- **完训实测（`model_29998.pt`, `terrain_levels = 5.3503`, `Mean reward = 98.95`）**：14 cm × 30 cm 八级楼梯 **`8/8` 一步一阶登顶（`8` 步上 `8` 阶）、平均/最低支撑率双 `100.0%`、脚踝最差落点 `+9.4 cm`、脚跟悬空 `0.0 cm`、立面撞击 `0` 次（`0.0 N`）、摆动最小过棱净空 `7.41 cm`**；平地重心横摆从 `10.53 cm` 减半至 **`5.68 cm`**，步宽从 `27.1 cm` 收正至 **`23.5 cm`**。
+
+#### 2. Stage 1 · SafeStair v2.4 NaturalWalk —— 修复平地高抬腿与零双支撑僵硬步态
+针对 `v2.3` 平地双视角目视核查与运动学定量分析暴露的 3 处平地不自然特征（平地抬脚 `16.1 cm` 像爬隐形楼梯、双脚支撑 `DS = 0.0%` 伴 `4.9%` 腾空蹦跳感、踝俯仰锁在 `[-35.6°, -5.9°]` 缺乏真人 `+7°` 蹬地滚转），在不改动任何楼梯安全奖励的前提下精准修正：
+- `flat_swing_foot_clearance`：`target_clearance: 0.145 → 0.085 m`，`std: 0.050 → 0.040`，`weight: 1.2 → 0.35`（保留楼梯专用 `swing_foot_clearance_stair = 1.5`）；
+- `feet_air_time_positive_biped`：`threshold: 0.40 → 0.32 s`，`weight: 2.0 → 1.0`（恢复人类 `15–25%` 双支撑过渡）；
+- `swing_foot_orientation_l2`：`weight: -0.8 → -0.20`（释放自然脚掌滚转蹬离）；
+- `AMP style_reward_scale`：`2.5 → 3.2`。
+
+#### 3. Stage 2 · ExplicitBEV v3.4 → v3.5 BiasFold —— 填平起步盲区黑洞 + 跨模态偏置对齐热启动突破
+- **v3.4 填平 `0.25–0.67 m` 起步盲区黑洞**（`bev_exteroception.py`, `scripts/deploy_g1_bev_rolling_preprocess.py`）：复位足底地面播撒从 `x ∈ [-0.15, +0.25] m` 扩至 **`x ∈ [-0.20, +0.72] m, |y| ≤ 0.30 m`**（`foot_seed_conf = 0.50`，实时深度扫到立即以 `conf = 1.0` 覆盖），同步继承 Stage 1 v2.3/v2.4 全套安全踏面与自然平地奖励；
+- **v3.5 首层线性偏置对齐跨模态热启动（Bias-Folded Manifold Alignment）**（`rsl_rl/rsl_rl/algorithms/ppo_amp.py`）：
+  - **根因定位**：直接把 Stage 1 深度 MoE 专家迁移到未训练的 BEV 编码器时，因教师深度 CNN 输出非负 ReLU 流形（`z_flat norm ≈ 11.31`）而初始 BEV 输出零均值流形（`z_bev0 norm ≈ 2.63`），导致首步即发生动作级联爆炸（`2.84 → 6.99 → 11.59 → 34.45`）并在 3 步内自碰撞触发 `base_contact = 1.0`；
+  - **零结构改动解法**：在 `PPOAMP.load()` 加载深度权重时自动重建教师深度 CNN 计算平地基准 `z_flat` 与初始平地 `z_bev0`，对 `mlp.gate[0]` 与全部 4 个 `mlp.experts[k][0]` 的视觉权重做温和缩放（显式 8 维 `×0.20`、空间 248 维 `×0.35`）并将精确线性补偿 `W_vis_old @ z_flat - W_vis_new @ z_bev0` 折叠进首层 bias，100% 兼容现有 ONNX 导出与推理；
+  - **实测跃升**：200 Hz MuJoCo 闭环中 `PPOAMP.load(model_29998.pt)` 从第 14 步摔倒变为**第 0 轮一步不调即稳健步行 5.0 秒（`act_max ≈ 1.24`）**；真实训练第 87 轮 `Mean ep_len` 从 `2.98` 飙升至 **`463.47`（>150×）**、`Mean reward` 迅速转正至 **`+21.80`**、显式楼梯分类达 **`85.6%`**。

@@ -1,7 +1,7 @@
 # Copyright (c) 2025-2026, The RoboLab Project Developers.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Stage-2 v3.3 FINAL Explicit Stair Geometry + Spatially Rolling 2.5D BEV Parkour for Unitree G1 + Gemini 335.
+"""Stage-2 v3.4 FINAL Explicit Stair Geometry + Spatially Rolling 2.5D BEV Parkour for Unitree G1 + Gemini 335.
 
 Combines ALL verified fixes for natural full-stride walking + safe zero-overhang / zero-hit stair climbing:
   1. Terrain-only depth rendering (``mesh_prim_paths=["/World/ground"]``) + 2-zone physical self-body mask
@@ -70,22 +70,22 @@ class G1ExplicitBEVCurriculumCfg(CurriculumCfg):
         func=mdp.modify_rewards_weight,
         params={
             "term_name": "feet_tread_safe_margin",
-            "init_weight": -0.05,
-            "final_weight": -0.75,
-            "lin_vel_threshold": (0.65, 0.82),
+            "init_weight": -0.15,
+            "final_weight": -1.50,
+            "lin_vel_threshold": (0.58, 0.75),
             "ang_vel_threshold": (0.0, 0.0),
-            "step_size": 0.04,
+            "step_size": 0.05,
         },
     )
     swing_toe_riser_cbf_weight = CurrTerm(
         func=mdp.modify_rewards_weight,
         params={
             "term_name": "swing_toe_riser_cbf",
-            "init_weight": 0.0,
-            "final_weight": 0.60,
-            "lin_vel_threshold": (0.65, 0.82),
+            "init_weight": 0.05,
+            "final_weight": 0.75,
+            "lin_vel_threshold": (0.58, 0.75),
             "ang_vel_threshold": (0.0, 0.0),
-            "step_size": 0.04,
+            "step_size": 0.05,
         },
     )
 
@@ -130,7 +130,7 @@ class G1ExplicitBEVObservationsCfg(ObservationsCfg):
                 "self_mask_x_max": 0.25,
                 "self_mask_y_half": 0.28,
                 "self_mask_z_min": 0.22,
-                "foot_seed_conf": 0.65,
+                "foot_seed_conf": 0.50,
             },
             noise=None,
         )
@@ -210,8 +210,8 @@ class G1ParkourExplicitBEVEnvCfg(G1ParkourSafeEnvCfg):
         self.scene.camera.data_histories = {"distance_to_image_plane_noised": BEV_DEPTH_RING_CAPACITY}
 
         # 5. Crisp upright gait rewards (inherits ALL v2.2 flat lift, anti-sway, anti-catwalk, toe-riser guard & AMP)
-        self.rewards.rewards.feet_air_time_positive_biped.weight = 2.0
-        self.rewards.rewards.feet_air_time_positive_biped.params["threshold"] = 0.40
+        self.rewards.rewards.feet_air_time_positive_biped.weight = 1.0
+        self.rewards.rewards.feet_air_time_positive_biped.params["threshold"] = 0.32
         self.rewards.rewards.swing_foot_clearance_stair.weight = 1.5
         self.rewards.rewards.swing_foot_clearance_stair.params["target_clearance"] = 0.050
         self.rewards.rewards.swing_foot_clearance_stair.params["std"] = 0.06
@@ -220,8 +220,8 @@ class G1ParkourExplicitBEVEnvCfg(G1ParkourSafeEnvCfg):
         self.rewards.rewards.feet_at_plane.weight = -0.10
         self.rewards.rewards.feet_at_plane.params["ref_num_rays"] = 95.0
 
-        self.rewards.rewards.feet_tread_safe_margin.weight = -0.05
-        self.rewards.rewards.swing_toe_riser_cbf.weight = 0.0
+        self.rewards.rewards.feet_tread_safe_margin.weight = -0.15
+        self.rewards.rewards.swing_toe_riser_cbf.weight = 0.05
         self.rewards.rewards.volume_points_penetration_feet.weight = -1.0
         self.rewards.rewards.volume_points_penetration_knee.weight = -1.0
         self.rewards.rewards.feet_stumble.weight = -1.0
@@ -235,7 +235,7 @@ class G1ParkourExplicitBEVEnvCfg(G1ParkourSafeEnvCfg):
         ):
             curr_term.params["init_weight"] = w_init
             curr_term.params["final_weight"] = w_final
-            curr_term.params["lin_vel_threshold"] = (0.65, 0.82)
+            curr_term.params["lin_vel_threshold"] = (0.58, 0.75)
             curr_term.params["step_size"] = 0.05
 
 

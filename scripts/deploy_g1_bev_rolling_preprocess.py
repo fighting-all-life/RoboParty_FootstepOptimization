@@ -210,7 +210,7 @@ class RollingBEVConfig:
     self_mask_x_max: float = 0.25       # Self-body box x < 0.25 m
     self_mask_y_half: float = 0.28      # Self-body box |y| < 0.28 m
     self_mask_z_min: float = 0.22       # Self-body box z > 0.22 m
-    foot_seed_conf: float = 0.65        # Proprioceptive stance-sole prior confidence on reset
+    foot_seed_conf: float = 0.50        # Proprioceptive stance-sole prior confidence on reset
     device: str = "cpu"
 
 
@@ -232,7 +232,7 @@ class G1RollingBEVPreprocessor:
         xs = self.cfg.x_min + (torch.arange(self.nx, device=self.device, dtype=torch.float32) + 0.5) * self.cfg.resolution
         ys = self.cfg.y_max - (torch.arange(self.ny, device=self.device, dtype=torch.float32) + 0.5) * self.cfg.resolution
         self._grid_x, self._grid_y = torch.meshgrid(xs, ys, indexing="ij")
-        self._foot_seed_mask = (self._grid_x >= -0.15) & (self._grid_x <= 0.25) & (torch.abs(self._grid_y) <= 0.25)
+        self._foot_seed_mask = (self._grid_x >= -0.20) & (self._grid_x <= 0.72) & (torch.abs(self._grid_y) <= 0.30)
 
         # Ray cache keyed by (img_h, img_w) so any downsampled resolution works seamlessly
         self._ray_cache: dict[tuple[int, int], torch.Tensor] = {}

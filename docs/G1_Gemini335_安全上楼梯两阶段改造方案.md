@@ -115,13 +115,13 @@ $$\Delta_{\text{land}} = \sqrt{\big(k\,\sigma_{\text{eff}}\cos 35^\circ\big)^2 +
 ### 3.3 阶段一启动命令（独立空卡直接运行）
 
 ```bash
-cd /home/daji/users/zhangxingming/Human/RoboParty/roboparty_train
+cd /path/to/RoboParty/roboparty_train
 
 # 假设你申请到的第一张空卡为 GPU_ID（例如 2）
 CUDA_VISIBLE_DEVICES=2 PYTHONUNBUFFERED=1 .venv/bin/python \
   robolab/scripts/rsl_rl/train.py \
   --task=G1_29DoF-Parkour-SafeStair \
-  --checkpoint=/home/daji/users/zhangxingming/Human/RoboParty/roboparty_train/logs/rsl_rl/g1_29dof_parkour_gemini335/2026-12-24_18-59-27/model_10000.pt \
+  --checkpoint=/path/to/RoboParty/roboparty_train/logs/rsl_rl/g1_29dof_parkour_gemini335/2026-12-24_18-59-27/model_10000.pt \
   --no-resume_optimizer_state \
   --viz=none --logger=tensorboard \
   --num_envs=2048 --max_iterations=6000
@@ -203,7 +203,7 @@ F_BEV (6 × 50 × 25)
 ### 4.5 阶段二启动命令（第二张空卡直接从头训练）
 
 ```bash
-cd /home/daji/users/zhangxingming/Human/RoboParty/roboparty_train
+cd /path/to/RoboParty/roboparty_train
 
 trainreg run -- env \
   CUDA_VISIBLE_DEVICES=<GPU_ID> \

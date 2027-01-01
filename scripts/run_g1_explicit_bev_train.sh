@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Stage 2 (ExplicitBEV v3.3 FINAL): Spatially Rolling 2.5D BEV + Decoupled Dual-Branch Explicit Stair Head
-# Supports both from-scratch (default 20000 iters) and checkpoint resume (CHECKPOINT=/path/to/model.pt).
+# Stage 2 (ExplicitBEV v3.5 BiasFold): Spatially Rolling 2.5D BEV + Decoupled Dual-Branch Explicit Stair Head
+# Strongly recommended: pass a completed Stage-1 SafeStair checkpoint (e.g. model_29998.pt) via CHECKPOINT=...
+# to trigger PPOAMP Bias-Folded Cross-Modal Warm-Start (full walking stability from iter 0!).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,8 +10,8 @@ cd "${REPO_ROOT}"
 
 GPU_ID="${GPU_ID:-0}"
 NUM_ENVS="${NUM_ENVS:-2048}"
-MAX_ITERS="${MAX_ITERS:-20000}"
-EXP_NAME="${EXP_NAME:-g1_29dof_parkour_gemini335_explicit_bev_v33}"
+MAX_ITERS="${MAX_ITERS:-8000}"
+EXP_NAME="${EXP_NAME:-g1_29dof_parkour_gemini335_explicit_bev_v35_biasfold}"
 CHECKPOINT="${CHECKPOINT:-}"
 RESET_OPT="${RESET_OPT:-1}"
 
@@ -26,10 +27,11 @@ if [[ -n "${CHECKPOINT}" ]]; then
   fi
 fi
 
-echo "[INFO] Launching G1_29DoF-Parkour-ExplicitBEV (v3.3 FINAL) on GPU=${GPU_ID}, num_envs=${NUM_ENVS}, iters=${MAX_ITERS}"
+echo "[INFO] Launching G1_29DoF-Parkour-ExplicitBEV (v3.5 BiasFold) on GPU=${GPU_ID}, num_envs=${NUM_ENVS}, iters=${MAX_ITERS}"
+echo "[INFO] Checkpoint (Stage-1 depth warm-start or Stage-2 resume): ${CHECKPOINT:-<scratch>}"
 echo "[INFO] Log file: ${LOG_FILE}"
 
-CUDA_VISIBLE_DEVICES="${GPU_ID}" PYTHONUNBUFFERED=1 .venv/bin/python \
+CUDA_VISIBLE_DEVICES="${GPU_ID}" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONUNBUFFERED=1 .venv/bin/python \
   robolab/scripts/rsl_rl/train.py \
   --task=G1_29DoF-Parkour-ExplicitBEV \
   --experiment_name="${EXP_NAME}" \

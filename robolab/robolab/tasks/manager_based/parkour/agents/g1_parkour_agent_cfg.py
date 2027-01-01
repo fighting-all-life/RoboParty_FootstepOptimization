@@ -32,7 +32,7 @@ class G1ParkourSafeAmpRunnerCfg(G1ParkourAmpRunnerCfg):
 
     def __post_init__(self):
         super().__post_init__()
-        # Soften AMP discriminator & boost style scale so clean upright human gait guides flat + stair walking
+        # Soften AMP discriminator & boost style scale (3.2 in v2.4) so natural human gait leads flat + stair walking
         self.algorithm.amp_cfg.disc_learning_rate = 2.5e-5
         self.algorithm.amp_cfg.grad_penalty_scale = 10.0
-        self.algorithm.amp_cfg.amp_discriminator.style_reward_scale = 2.5
+        self.algorithm.amp_cfg.amp_discriminator.style_reward_scale = 3.2

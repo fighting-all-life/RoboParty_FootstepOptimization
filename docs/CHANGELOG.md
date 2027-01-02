@@ -128,3 +128,23 @@
   - **根因定位**：直接把 Stage 1 深度 MoE 专家迁移到未训练的 BEV 编码器时，因教师深度 CNN 输出非负 ReLU 流形（`z_flat norm ≈ 11.31`）而初始 BEV 输出零均值流形（`z_bev0 norm ≈ 2.63`），导致首步即发生动作级联爆炸（`2.84 → 6.99 → 11.59 → 34.45`）并在 3 步内自碰撞触发 `base_contact = 1.0`；
   - **零结构改动解法**：在 `PPOAMP.load()` 加载深度权重时自动重建教师深度 CNN 计算平地基准 `z_flat` 与初始平地 `z_bev0`，对 `mlp.gate[0]` 与全部 4 个 `mlp.experts[k][0]` 的视觉权重做温和缩放（显式 8 维 `×0.20`、空间 248 维 `×0.35`）并将精确线性补偿 `W_vis_old @ z_flat - W_vis_new @ z_bev0` 折叠进首层 bias，100% 兼容现有 ONNX 导出与推理；
   - **实测跃升**：200 Hz MuJoCo 闭环中 `PPOAMP.load(model_29998.pt)` 从第 14 步摔倒变为**第 0 轮一步不调即稳健步行 5.0 秒（`act_max ≈ 1.24`）**；真实训练第 87 轮 `Mean ep_len` 从 `2.98` 飙升至 **`463.47`（>150×）**、`Mean reward` 迅速转正至 **`+21.80`**、显式楼梯分类达 **`85.6%`**。
+### 2027-01-02：Stage 1 v2.4 真机级 Sim2Sim 全项压力测试 + 半径 2 背景优先补洞管线 & Stage 2 v3.5 完训验收 + v3.6 NaturalBEV 精调版
+
+#### 1. Stage 1 · SafeStair v2.4 NaturalWalk（`model_31997.pt`）—— 19/20 真机级 Sim2Sim 零摔倒过关
+- **完训收敛指标**：`terrain_levels = 5.4821`、`Mean reward = 105.65`、`time_out = 84.64%`、`AMP/style = 0.0208`（历史最高风格分）；
+- **5 维真机级 Sim2Sim 压力测试（200 Hz MuJoCo）**：
+  - **4 种变阶楼梯全部 `8/8` 零摔倒**：`12×30 cm`、`14×30 cm`、`16×28 cm` 与 `15×25 cm` 窄梯平均支撑率达 **`95.7%–100.0%`**；
+  - **实机 Gemini 335 传感器劣化全部 `8/8` 零摔倒**：叠加测距高斯噪点 + 坏点 + `40 ms` 延迟 + `±2°` 支架俯仰偏差，平均支撑率仍保持 **`98.4%–100.0%`**；
+  - **全速度域 + 急停 + 抗外推**：原地站立 / 慢走 / 快走 / 侧移+转向 / 急停（制动距 `0.17 m`）与楼梯中途 `80 N × 0.15 s` 推搡均零摔倒（`100%` 支撑 / `0` 磕碰）；`unitree_sdk2` 29 关节顺序逐项对齐；CPU ONNX 单帧推理 `0.35 ms`（4T）/ `0.77 ms`（1T）；
+- **实机上机前 3 项补测与实机预处理升级**：
+  - **连续 8 级下楼梯（`14×30 cm`）**：`8/8` 零摔倒、`100%` 支撑（仅 `ankle_pitch` 瞬时峰值 `116.8%`、`0.43%` 帧触及力矩上限）；
+  - **`1.0 m` 无墙 / 带墙窄走廊梯**：均 `8/8` 零摔倒、`0` 次擦墙、**峰值电机力矩仅 `86.8%`（`0.0%` 饱和）**；
+  - **新增半径 2 背景优先补洞 5 步真机前处理（`scripts/deploy_g1_depth_preprocess.py`）**：针对 Gemini 335 在台阶立面处必然出现的 `depth == 0` 立体阴影空洞，采用 `5×5` 邻域最远有效深度（`fill_holes_bg_priority`）+ `3×3` 中值滤波，实测将立面空洞引起的横向漂移**压降 `5.6×`（`28.5 cm → 5.1 cm`）**，纯 NumPy 单帧仅 `~0.3–1.6 ms`；同步为 Stage 2 `scripts/deploy_g1_bev_rolling_preprocess.py` 补齐 `hole_fill_radius = 2`。
+
+#### 2. Stage 2 · ExplicitBEV v3.5 BiasFold（`model_7999.pt`）完训验收 & v3.6 NaturalBEV 精调发布
+- **v3.5 BiasFold 完训指标（`8000/8000` iter）**：`terrain_levels = 6.0161`（峰值 `6.21`，全系列最高）、`tracking_exp_vel_xy = 0.8031`（历史最高）、`time_out = 85.66%`、`AMP/style = 0.0195`；显式楼梯头达 **`cls_acc = 98.33%`、`hMAE = 1.06 cm`、`dMAE = 1.29 cm`**；
+- **200 Hz MuJoCo 实测亮点**：`14×30 cm` 八级楼梯 **`8/8` 登顶且在后方 `1.12 m` 悬崖边自主识别 `DOWN (26.8–37.8 cm)` 急停保命（`fell = False`）**，`0/9` 浅踏、`worst_ankle = +10.1 cm`、脚跟悬空 `0.0 cm`、平均支撑率 **`97.6%`**（最低 `78.1%`），平地上身横滚抖动仅 `2.92°`（最大 `4.4°`）、真人 `+10.1°` 蹬地滚转、峰值力矩仅 `65.2%`；
+- **v3.6 NaturalBEV 精调优化**（仅作用于 Stage 2，不改动 Stage 0/1；供基于 `model_7999.pt` 续训 `3000` iter 收尾）：
+  - **平地步态彻底自然化**：`flat_swing_foot_clearance` 收紧至 `target = 0.075 m, std = 0.035, weight = 0.25`，`feet_air_time_positive_biped` 调整为 `threshold = 0.30 s, weight = 0.8`，`AMP style_reward_scale` 提至 `3.5`，彻底消除因 `v3.5` 启动早于 `v2.4` 残留的 `15.3 cm` 平地高抬腿与零双支撑；
+  - **29-DoF 稳腰保相机外参**：`waist_roll_yaw_deviation: -3.0 → -6.0`、`waist_pitch_deviation: -0.3 → -3.0`，在不硬锁 6 自由度、不破坏 29-DoF 抗反扭矩平衡的前提下稳住头部 `35°` Gemini 335 外参；
+  - **续训即刻满强度楼梯护栏**：上调 Stage 2 续训初始安全权重（`feet_tread_safe_margin: -0.15 → -0.80`、`swing_toe_riser_cbf: 0.05 → 0.45`、`volume_points_penetration: -1.0 → -8.0`、`lin_vel_threshold = (0.55, 0.72)`），把最后 3 次轻微立面擦碰清零、支撑率由 `97.6%` 推向 `100%`。

@@ -211,6 +211,7 @@ class RollingBEVConfig:
     self_mask_y_half: float = 0.28      # Self-body box |y| < 0.28 m
     self_mask_z_min: float = 0.22       # Self-body box z > 0.22 m
     foot_seed_conf: float = 0.50        # Proprioceptive stance-sole prior confidence on reset
+    hole_fill_radius: int = 2           # Radius-2 background-priority hole filling (5x5 max-valid) for riser IR shadows
     device: str = "cpu"
 
 
@@ -416,9 +417,17 @@ class G1RollingBEVPreprocessor:
                 warped_z = self.bev_z_mem
                 warped_conf = self.bev_conf
 
-        # Step 3b: Back-project current depth frame -> torso -> pelvis -> gravity-aligned pelvis frame
+        # Step 3b: Radius-2 background-priority hole filling (prevents riser depth=0 shadow bands from creating phantom walls)
         depth_t = torch.as_tensor(depth_m, device=self.device, dtype=torch.float32)
         img_h, img_w = int(depth_t.shape[0]), int(depth_t.shape[1])
+        if self.cfg.hole_fill_radius > 0:
+            r = int(self.cfg.hole_fill_radius)
+            v_raw = torch.isfinite(depth_t) & (depth_t > self.cfg.depth_min + 0.01) & (depth_t < self.cfg.depth_max - 0.02)
+            if not bool(v_raw.all()):
+                work = torch.where(v_raw, depth_t, torch.full_like(depth_t, -1.0)).unsqueeze(0).unsqueeze(0)
+                bg_max = F.max_pool2d(work, kernel_size=2 * r + 1, stride=1, padding=r).squeeze(0).squeeze(0)
+                # Fill only holes that have at least one valid neighbor within radius r (leave large blind regions invalid)
+                depth_t = torch.where(v_raw, depth_t, torch.where(bg_max > 0.0, bg_max, depth_t))
         rays_torso = self._get_ray_dirs_torso(img_h, img_w)  # (HW, 3)
 
         d_flat = depth_t.reshape(-1)

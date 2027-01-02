@@ -137,7 +137,7 @@ class G1ParkourExplicitBEVAmpRunnerCfg(G1ParkourAmpRunnerCfg):
             amp_discriminator=RslRlAmpCfg.AMPDiscriminatorCfg(
                 hidden_dims=[512, 256],
                 activation="ReLU",
-                style_reward_scale=3.2,
+                style_reward_scale=3.5,
                 task_style_lerp=0.3,
             ),
             loss_type="LSGAN",
